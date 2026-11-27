@@ -44,7 +44,7 @@ class S11DashboardScreen extends StatelessWidget {
                         ),
                       ),
                       Text(
-                        'HryFine BLE Protocol (0xAB) • Bebas Iklan',
+                        'HryFine BLE Protocol (0xDF) • Bebas Iklan',
                         style: TextStyle(
                           fontSize: 11,
                           color: Colors.white60,
@@ -433,7 +433,7 @@ class _NotificationAndCallTestCard extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             Text(
-              'Mengirim frame protokol 0xAB ke Characteristic 6e400002-b5a3-f393-e0a9-e50e24dcca9f',
+              'Mengirim frame protokol 0xDF ke Characteristic 6e400002-b5a3-f393-e0a9-e50e24dcca9f',
               style: TextStyle(
                 fontSize: 12,
                 color: Colors.white.withValues(alpha: 0.65),
@@ -529,6 +529,33 @@ class _NotificationAndCallTestCard extends StatelessWidget {
                 ),
               ],
             ),
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                key: const Key('test_find_bracelet_button'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppTheme.amberAccent,
+                  foregroundColor: Colors.black,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                ),
+                onPressed: () async {
+                  await viewModel.testFindBracelet();
+                  if (context.mounted) {
+                    _showActionSnackBar(
+                      context,
+                      viewModel.statusMessage ??
+                          'Perintah Test Getar Jam (Key 11) diproses.',
+                    );
+                  }
+                },
+                icon: const Icon(Icons.vibration_rounded, size: 18),
+                label: const Text(
+                  'Test Getar Jam (Find Watch - Key 11)',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ),
           ],
         ),
       ),
@@ -555,7 +582,7 @@ class _PacketLogConsoleCard extends StatelessWidget {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 const Text(
-                  'Inspector Paket BLE (Header 0xAB)',
+                  'Inspector Paket BLE (Header 0xDF)',
                   style: TextStyle(
                     fontSize: 15,
                     fontWeight: FontWeight.bold,
@@ -582,7 +609,7 @@ class _PacketLogConsoleCard extends StatelessWidget {
                 ),
               )
             else
-              ...logs.take(6).map(
+              ...logs.take(25).map(
                     (S11PacketLog entry) => Container(
                       margin: const EdgeInsets.only(bottom: 8),
                       padding: const EdgeInsets.all(10),
@@ -605,19 +632,25 @@ class _PacketLogConsoleCard extends StatelessWidget {
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w700,
-                                    color: entry.direction == 'RX'
-                                        ? AppTheme.limeAccent
-                                        : AppTheme.cyanAccent,
+                                    color: switch (entry.direction) {
+                                      'RX' => AppTheme.limeAccent,
+                                      'GATT' => AppTheme.amberAccent,
+                                      _ => AppTheme.cyanAccent,
+                                    },
                                   ),
                                 ),
                               ),
                               Text(
-                                '${entry.packet.length}B • ${entry.direction == 'RX' ? "Notify RX" : (entry.transmittedOverBle ? "GATT TX" : "Preview")}',
+                                entry.direction == 'GATT'
+                                    ? 'GATT Table'
+                                    : '${entry.packet.length}B • ${entry.direction == 'RX' ? "Notify RX" : (entry.transmittedOverBle ? "GATT TX" : "Preview")}',
                                 style: TextStyle(
                                   fontSize: 10,
-                                  color: entry.transmittedOverBle
-                                      ? AppTheme.limeAccent
-                                      : Colors.white54,
+                                  color: entry.direction == 'GATT'
+                                      ? AppTheme.amberAccent
+                                      : (entry.transmittedOverBle
+                                          ? AppTheme.limeAccent
+                                          : Colors.white54),
                                 ),
                               ),
                             ],

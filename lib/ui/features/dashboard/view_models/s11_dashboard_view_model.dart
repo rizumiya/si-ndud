@@ -55,6 +55,8 @@ class S11DashboardViewModel extends ChangeNotifier {
         status: S11BleProtocol.callStatusEnded,
       );
 
+  Future<void> testFindBracelet() => _bleService.testFindBracelet();
+
   void clearPacketLogs() => _bleService.clearLogs();
 
   @override

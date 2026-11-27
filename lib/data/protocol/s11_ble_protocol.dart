@@ -8,8 +8,11 @@ import '../../domain/models/s11_models.dart';
 class S11BleProtocol {
   const S11BleProtocol._();
 
-  /// Byte header tetap protokol HryFine (`0xAB`).
-  static const int ackHeader = 0xAB;
+  /// Byte header paket kirim HryFine (`ACK_HEADER` = -33 = `0xDF`).
+  static const int ackHeader = 0xDF;
+
+  /// Header paket konfirmasi/balasan (`ACK_RESPONSE_HEADER`, -3).
+  static const int ackResponseHeader = 0xFD;
 
   /// Versi protokol tetap (`0x01`).
   static const int protocolVersion = 0x01;
@@ -17,14 +20,38 @@ class S11BleProtocol {
   /// Command group untuk pengaturan waktu, panggilan, dan push notifikasi (`cmd = 2`).
   static const int cmdSettingsAndNotification = 0x02;
 
+  /// Command group informasi & kapabilitas perangkat (`cmd = 25` / `0x19`).
+  static const int cmdDeviceInfo = 25;
+
+  /// Command group kontrol binding / pairing HryFine (`cmd = 31` / `0x1F`).
+  static const int cmdBindControl = 31;
+
   /// Command key sinkronisasi waktu (`key = 1`).
   static const int keyTimeSync = 0x01;
+
+  /// Command key pengaktif sakelar notifikasi (`SettingIssuedUtils.settingNotify`, `key = 7`).
+  static const int keyNotifySwitch = 7;
+
+  /// Key profil pengguna (`setProfile`, cmd = 2, key = 4).
+  static const int keySetProfile = 4;
+
+  /// Command key cari jam / test getar motor (`findBracelet`, `key = 11` / `0x0B`).
+  static const int keyFindBracelet = 11;
 
   /// Command key push panggilan masuk (`key = 17` / `0x11`).
   static const int keyIncomingCall = 17;
 
   /// Command key push notifikasi pesan (`key = 18` / `0x12`).
   static const int keyMessagePush = 18;
+
+  /// Command key permintaan fitur perangkat (`cmd = 25`, `key = 0`).
+  static const int keyGetDeviceFeatures = 0;
+
+  /// Command key permintaan status koneksi BT Classic/BLE (`cmd = 2`, `key = 60` / `0x3C`).
+  static const int keyRequestBtConnectStatus = 60;
+
+  /// Command key status pairing HryFine (`cmd = 31`, `key = 2`).
+  static const int keyPairStatus = 2;
 
   /// Kode tipe aplikasi pada `payload[0]` untuk Push Notifikasi Pesan (`key = 18`).
   static const int appTypeSms = 1;
@@ -59,10 +86,10 @@ class S11BleProtocol {
     return clean.length <= maxChars ? clean : clean.substring(0, maxChars);
   }
 
-  /// Membungkus `cmd`, `key`, dan `payload` dengan 8-byte header `0xAB` (`getSendByte`).
+  /// Membungkus `cmd`, `key`, dan `payload` dengan 8-byte header `0xDF` (`getSendByte`).
   ///
   /// Struktur Header (8 byte):
-  /// - `[0]` : `0xAB` (`ACK_HEADER`)
+  /// - `[0]` : `0xDF` (`ACK_HEADER`)
   /// - `[1]` : `((payload.length + 5) >> 8) & 0xFF`
   /// - `[2]` : `(payload.length + 5) & 0xFF`
   /// - `[3]` : `cmd`
@@ -120,6 +147,163 @@ class S11BleProtocol {
       cmd: cmdSettingsAndNotification,
       key: keyTimeSync,
       payload: payload,
+    );
+  }
+
+  /// Membentuk paket 19-byte Pengaktif Sakelar Notifikasi (`SettingIssuedUtils.settingNotify`, `cmd = 2`, `key = 7`).
+  ///
+  /// Payload 11 byte `[1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0]` mengaktifkan:
+  /// - indeks `0`: Call (`1`)
+  /// - indeks `1`: SMS (`1`)
+  /// - indeks `4`: Facebook / Telegram (`1`)
+  /// - indeks `8`: WhatsApp (`1`)
+  ///
+  /// Menghasilkan frame: `DF 00 10 02 01 07 00 0B 01 01 00 00 01 00 00 00 01 00 00`.
+  static Uint8List buildEnableNotifySwitchesPacket() {
+    const List<int> payload = <int>[1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0];
+    return getSendByte(
+      cmd: cmdSettingsAndNotification,
+      key: keyNotifySwitch,
+      payload: payload,
+    );
+  }
+
+  /// Command ID autentikasi/handshake HryFine (`CommandID` di HryFine 3.8.26).
+  static const int cmdFirmwareQuery = 0xF0; // -16: paket verifikasi acak
+  static const int cmdUnlock = 0xF1; // -15: dikirim setelah verifikasi cocok
+  static const int cmdDeviceInfoQuery = 0xF3; // -13: versi firmware & nama proyek
+  static const int cmdBindDevice = 3; // ikat perangkat dengan kode pengguna 8 karakter
+
+  /// Menyisipkan byte checksum pada indeks 3 (`NotifyWriteUtils.addSumCheck`).
+  ///
+  /// Checksum = jumlah seluruh byte frame (tanpa checksum) & 0xFF. Hanya
+  /// berlaku untuk frame ber-header `0xDF`; frame lain dikembalikan apa adanya.
+  static Uint8List addSumCheck(Uint8List packet) {
+    if (packet.length < 3 || packet[0] != ackHeader) return packet;
+    int sum = 0;
+    for (final int b in packet) {
+      sum += b;
+    }
+    final Uint8List out = Uint8List(packet.length + 1);
+    out.setRange(0, 3, packet);
+    out[3] = sum & 0xFF;
+    out.setRange(4, out.length, packet, 3);
+    return out;
+  }
+
+  /// Frame ACK dari app ke jam (`AckPackageConfigUtils.configAck`).
+  static Uint8List buildAckPacket({
+    required int cmd,
+    required int key,
+    int param = 0,
+    int status = 1,
+  }) {
+    final Uint8List packet = Uint8List.fromList(<int>[
+      ackResponseHeader,
+      0,
+      5,
+      0,
+      cmd & 0xFF,
+      key & 0xFF,
+      (param >> 8) & 0xFF,
+      param & 0xFF,
+      status & 0xFF,
+    ]);
+    int sum = 0;
+    for (final int b in packet) {
+      sum += b;
+    }
+    packet[3] = sum & 0xFF;
+    return packet;
+  }
+
+  /// Kode verifikasi yang diharapkan dari jam: jumlah `(b ^ 255)` & 0xFF.
+  static int verificationCodeOf(List<int> code) {
+    int sum = 0;
+    for (final int b in code) {
+      sum += (b & 0xFF) ^ 0xFF;
+    }
+    return sum & 0xFF;
+  }
+
+  /// Paket verifikasi (`getVerification`): `cmd = 0xF0, key = 0`, payload 8 karakter ASCII.
+  static Uint8List buildVerificationPacket(List<int> code) =>
+      getSendByte(cmd: cmdFirmwareQuery, key: 0, payload: code);
+
+  /// Paket unlock (`cmd = 0xF1, key = 0, payload = [0]`).
+  static Uint8List buildUnlockPacket() =>
+      getSendByte(cmd: cmdUnlock, key: 0, payload: const <int>[0]);
+
+  /// Permintaan info perangkat (`cmd = 0xF3, key = 0`).
+  static Uint8List buildDeviceInfoQueryPacket() =>
+      getSendByte(cmd: cmdDeviceInfoQuery, key: 0);
+
+  /// Ikat perangkat (`bandleDevice`: `cmd = 3, key = 0`, payload kode pengguna ASCII).
+  static Uint8List buildBindDevicePacket(String userCode) => getSendByte(
+        cmd: cmdBindDevice,
+        key: 0,
+        payload: ascii.encode(userCode),
+      );
+
+  /// Membentuk paket profil pengguna (`setProfile`, `cmd = 2`, `key = 4`):
+  /// gender, usia, tinggi (cm), berat dikemas lewat bit-shifting 4 byte.
+  static Uint8List buildSetProfilePacket({
+    int gender = 1,
+    int age = 25,
+    int height = 170,
+    int weight = 65,
+  }) {
+    return getSendByte(
+      cmd: cmdSettingsAndNotification,
+      key: keySetProfile,
+      payload: <int>[
+        ((gender << 7) + age) & 0xFF,
+        (height >> 1) & 0xFF,
+        (((height & 1) << 7) + (weight >> 3)) & 0xFF,
+        ((weight & 7) << 5) & 0xFF,
+      ],
+    );
+  }
+
+  /// Membentuk paket permintaan kapabilitas/fitur perangkat (`cmd = 25`, `key = 0`).
+  ///
+  /// Menghasilkan frame: `DF 00 05 19 01 00 00 00`.
+  static Uint8List buildGetDeviceFeaturesPacket() {
+    return getSendByte(
+      cmd: cmdDeviceInfo,
+      key: keyGetDeviceFeatures,
+    );
+  }
+
+  /// Membentuk paket permintaan status koneksi Bluetooth (`cmd = 2`, `key = 60` / `0x3C`).
+  ///
+  /// Menghasilkan frame: `DF 00 05 02 01 3C 00 00`.
+  static Uint8List buildRequestBtConnectStatusPacket() {
+    return getSendByte(
+      cmd: cmdSettingsAndNotification,
+      key: keyRequestBtConnectStatus,
+    );
+  }
+
+  /// Membentuk paket status pairing HryFine (`cmd = 31`, `key = 2`).
+  ///
+  /// Menghasilkan frame saat `paired == true`: `DF 00 06 1F 01 02 00 01 01`.
+  static Uint8List buildPairStatusPacket({bool paired = true}) {
+    return getSendByte(
+      cmd: cmdBindControl,
+      key: keyPairStatus,
+      payload: <int>[paired ? 1 : 0],
+    );
+  }
+
+  /// Membentuk paket Cari Jam / Test Getar Motor (`findBracelet`, `cmd = 2`, `key = 11` / `0x0B`).
+  ///
+  /// Menghasilkan frame saat `vibrate == true`: `DF 00 06 02 01 0B 00 01 01`.
+  static Uint8List buildFindBraceletPacket({bool vibrate = true}) {
+    return getSendByte(
+      cmd: cmdSettingsAndNotification,
+      key: keyFindBracelet,
+      payload: <int>[vibrate ? 1 : 0],
     );
   }
 
@@ -264,12 +448,17 @@ class S11BleProtocol {
     return chunks;
   }
 
+  /// Header paket masuk dari jam belum terverifikasi; terima header kirim
+  /// (`0xDF`), balasan (`0xFD`), dan header lama (`0xAB`).
+  static bool _isKnownHeader(int header) =>
+      header == ackHeader || header == ackResponseHeader || header == 0xAB;
+
   /// Mem-parsing paket sensor kesehatan masuk dari `6e400003-b5a3-f393-e0a9-e50e24dcca9f`.
   static S11SensorSnapshot? parseIncomingSensorPacket(
     List<int> data, {
     S11SensorSnapshot? current,
   }) {
-    if (data.length < 10 || (data[0] & 0xFF) != ackHeader) {
+    if (data.length < 10 || !_isKnownHeader(data[0] & 0xFF)) {
       return null;
     }
 
@@ -316,10 +505,64 @@ class S11BleProtocol {
         (bytes[offset + 3] & 0xFF);
   }
 
-  /// Mengubah array byte menjadi representasi string Hex (`AB 00 09 ...`).
+  /// Mengubah array byte menjadi representasi string Hex (`DF 00 09 ...`).
   static String toHexString(List<int> bytes) {
     return bytes
         .map((int b) => (b & 0xFF).toRadixString(16).padLeft(2, '0').toUpperCase())
         .join(' ');
+  }
+}
+
+/// Perakit frame masuk dari `6e400003` (`NotifyWriteUtils.dataHandle`).
+///
+/// Frame data jam berheader `0xDF` dengan panjang total `field panjang + 4`
+/// dan bisa terpecah beberapa notifikasi; ACK berheader `0xFD` (9 byte).
+class S11FrameAssembler {
+  Uint8List? _buffer;
+  int _filled = 0;
+
+  /// Menambahkan satu notifikasi; mengembalikan frame lengkap atau `null`.
+  Uint8List? feed(List<int> chunk) {
+    if (chunk.isEmpty) return null;
+    final int first = chunk[0] & 0xFF;
+    final bool startsFrame =
+        first == S11BleProtocol.ackHeader || first == S11BleProtocol.ackResponseHeader;
+
+    if (_buffer != null && startsFrame) {
+      // Frame sebelumnya tak lengkap; mulai ulang.
+      _buffer = null;
+      _filled = 0;
+    }
+
+    if (_buffer == null) {
+      if (first == S11BleProtocol.ackResponseHeader) {
+        return Uint8List.fromList(chunk);
+      }
+      if (first != S11BleProtocol.ackHeader || chunk.length < 3) return null;
+      final int total = (((chunk[1] & 0xFF) << 8) + (chunk[2] & 0xFF)) + 4;
+      _buffer = Uint8List(total);
+      _filled = 0;
+    }
+
+    final Uint8List buffer = _buffer!;
+    final int room = buffer.length - _filled;
+    final int take = chunk.length < room ? chunk.length : room;
+    buffer.setRange(_filled, _filled + take, chunk);
+    _filled += take;
+
+    if (_filled < buffer.length) return null;
+    _buffer = null;
+    _filled = 0;
+    return buffer;
+  }
+
+  /// Checksum frame masuk valid jika jumlah semua byte selain indeks 3 sama dengan byte indeks 3.
+  static bool hasValidChecksum(Uint8List frame) {
+    if (frame.length < 4) return false;
+    int sum = 0;
+    for (int i = 0; i < frame.length; i++) {
+      if (i != 3) sum += frame[i];
+    }
+    return (sum & 0xFF) == frame[3];
   }
 }

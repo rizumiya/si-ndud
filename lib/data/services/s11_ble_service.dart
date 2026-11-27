@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
@@ -20,6 +21,8 @@ abstract class S11BleAdapter {
     required void Function(String deviceId, String deviceName) onDeviceConnected,
     required void Function(List<int> data) onNotificationReceived,
     required void Function() onDisconnected,
+    void Function(String warning)? onWarning,
+    void Function(String title, String details)? onGattDiscovered,
   });
 
   Future<void> disconnect();
@@ -35,7 +38,6 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
   BluetoothCharacteristic? _writeCharacteristic;
   BluetoothCharacteristic? _notifyCharacteristic;
   BluetoothCharacteristic? _batteryCharacteristic;
-  int _negotiatedMtu = 23;
 
   StreamSubscription<List<ScanResult>>? _scanSubscription;
   StreamSubscription<BluetoothConnectionState>? _connectionSubscription;
@@ -52,6 +54,8 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     required void Function(String deviceId, String deviceName) onDeviceConnected,
     required void Function(List<int> data) onNotificationReceived,
     required void Function() onDisconnected,
+    void Function(String warning)? onWarning,
+    void Function(String title, String details)? onGattDiscovered,
   }) async {
     await _cancelScanSubscription();
 
@@ -70,6 +74,8 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
           onDeviceConnected: onDeviceConnected,
           onNotificationReceived: onNotificationReceived,
           onDisconnected: onDisconnected,
+          onWarning: onWarning,
+          onGattDiscovered: onGattDiscovered,
         );
         return;
       } catch (_) {
@@ -135,6 +141,8 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
           onDeviceConnected: onDeviceConnected,
           onNotificationReceived: onNotificationReceived,
           onDisconnected: onDisconnected,
+          onWarning: onWarning,
+          onGattDiscovered: onGattDiscovered,
         );
         return;
       } catch (error) {
@@ -194,6 +202,8 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
       onDeviceConnected: onDeviceConnected,
       onNotificationReceived: onNotificationReceived,
       onDisconnected: onDisconnected,
+      onWarning: onWarning,
+      onGattDiscovered: onGattDiscovered,
     );
   }
 
@@ -212,6 +222,8 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     required void Function(String deviceId, String deviceName) onDeviceConnected,
     required void Function(List<int> data) onNotificationReceived,
     required void Function() onDisconnected,
+    void Function(String warning)? onWarning,
+    void Function(String title, String details)? onGattDiscovered,
   }) async {
     await device.connect(
       license: License.nonprofit,
@@ -264,12 +276,18 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     await Future<void>.delayed(const Duration(milliseconds: 250));
 
     try {
-      await _discoverAndBindCharacteristics(device);
+      await _discoverAndBindCharacteristics(
+        device,
+        onGattDiscovered: onGattDiscovered,
+      );
       initialDiscoveryDone = true;
 
       if (bondChangedToBondedDuringProcess) {
         bondChangedToBondedDuringProcess = false;
-        await _discoverAndBindCharacteristics(device);
+        await _discoverAndBindCharacteristics(
+          device,
+          onGattDiscovered: onGattDiscovered,
+        );
       }
     } catch (error) {
       await _bondSubscription?.cancel();
@@ -281,25 +299,24 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
       rethrow;
     }
 
-    // Negosiasi MTU 247 segera setelah discoverServices() agar paket notifikasi/panggilan bisa dikirim utuh
-    _negotiatedMtu = 23;
-    try {
-      final int requestedMtu = await device.requestMtu(247);
-      if (requestedMtu > 0) {
-        _negotiatedMtu = requestedMtu;
+    if (!kIsWeb && Platform.isAndroid) {
+      try {
+        await device.requestConnectionPriority(
+          connectionPriorityRequest: ConnectionPriority.high,
+        );
+      } catch (_) {
+        // Abaikan jika perangkat menolak requestConnectionPriority
       }
-    } catch (_) {
-      _negotiatedMtu = device.mtuNow > 0 ? device.mtuNow : 23;
     }
 
     if (_notifyCharacteristic != null) {
+      await _notifySubscription?.cancel();
+      _notifySubscription =
+          _notifyCharacteristic!.onValueReceived.listen(onNotificationReceived);
       try {
         await _notifyCharacteristic!.setNotifyValue(true);
-        await _notifySubscription?.cancel();
-        _notifySubscription =
-            _notifyCharacteristic!.onValueReceived.listen(onNotificationReceived);
-      } catch (_) {
-        // Kegagalan mengaktifkan notify tidak boleh menggagalkan koneksi utama
+      } catch (error) {
+        onWarning?.call('Gagal mengaktifkan notify 6e400003: $error');
       }
     }
 
@@ -315,7 +332,10 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     onDeviceConnected(device.remoteId.str, resolvedName);
   }
 
-  Future<void> _discoverAndBindCharacteristics(BluetoothDevice device) async {
+  Future<void> _discoverAndBindCharacteristics(
+    BluetoothDevice device, {
+    void Function(String title, String details)? onGattDiscovered,
+  }) async {
     final Future<void>? inFlight = _ongoingDiscovery;
     if (inFlight != null) {
       await inFlight;
@@ -329,6 +349,29 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
       if (services.isEmpty) {
         await Future<void>.delayed(const Duration(milliseconds: 300));
         services = await device.discoverServices();
+      }
+
+      // Catat seluruh tabel GATT (Service + Characteristic + properti) ke log [GATT]
+      for (final BluetoothService service in services) {
+        final String charSummary = service.characteristics.isEmpty
+            ? '(tidak ada characteristic)'
+            : service.characteristics.map((BluetoothCharacteristic c) {
+                final List<String> props = <String>[];
+                if (c.properties.read) props.add('READ');
+                if (c.properties.write) props.add('WRITE');
+                if (c.properties.writeWithoutResponse) {
+                  props.add('WRITE_NO_RESP');
+                }
+                if (c.properties.notify) props.add('NOTIFY');
+                if (c.properties.indicate) props.add('INDICATE');
+                return '${c.uuid.str} [${props.join(', ')}]';
+              }).join('\n');
+
+        debugPrint('[S11-GATT] Service ${service.uuid.str}\n$charSummary');
+        onGattDiscovered?.call(
+          'Service ${service.uuid.str}',
+          charSummary,
+        );
       }
 
       BluetoothService? primaryService;
@@ -419,17 +462,12 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     BluetoothCharacteristic characteristic,
     Uint8List packet,
   ) async {
-    final int deviceMtu = _connectedDevice?.mtuNow ?? _negotiatedMtu;
-    final int effectiveMtu =
-        deviceMtu > _negotiatedMtu ? deviceMtu : _negotiatedMtu;
-
-    // Jika MTU perangkat >= panjang paket (dan >= panjang + 3 ATT header), kirim sekaligus
-    if (effectiveMtu >= packet.length && (effectiveMtu - 3) >= packet.length) {
+    if (packet.length <= S11BleProtocol.maxBleMtuChunkBytes) {
       await _writeBytesWithFallback(characteristic, packet);
       return;
     }
 
-    // Jika masih harus dipecah per 20 byte, kirim berurutan dengan jeda 60ms antar-chunk
+    // Chipset BLE HryFine memproses stream UART 20-byte secara berurutan lewat Write Without Response
     final List<Uint8List> chunks = S11BleProtocol.splitIntoChunks(
       packet,
       chunkSize: S11BleProtocol.maxBleMtuChunkBytes,
@@ -437,7 +475,7 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     for (int i = 0; i < chunks.length; i++) {
       await _writeBytesWithFallback(characteristic, chunks[i]);
       if (i < chunks.length - 1) {
-        await Future<void>.delayed(const Duration(milliseconds: 60));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
       }
     }
   }
@@ -446,11 +484,20 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     BluetoothCharacteristic characteristic,
     Uint8List bytes,
   ) async {
-    try {
-      await characteristic.write(bytes, withoutResponse: false);
-    } catch (_) {
-      await characteristic.write(bytes, withoutResponse: true);
+    final bool supportsWithoutResponse =
+        characteristic.properties.writeWithoutResponse;
+    final bool supportsWithResponse = characteristic.properties.write;
+
+    if (supportsWithoutResponse) {
+      try {
+        await characteristic.write(bytes, withoutResponse: true);
+        return;
+      } catch (_) {
+        if (!supportsWithResponse) rethrow;
+      }
     }
+
+    await characteristic.write(bytes, withoutResponse: false);
   }
 
   @override
@@ -480,7 +527,6 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     _writeCharacteristic = null;
     _notifyCharacteristic = null;
     _batteryCharacteristic = null;
-    _negotiatedMtu = 23;
   }
 }
 
@@ -498,6 +544,10 @@ class S11BleService {
 
   static const String targetDeviceName = 'S11';
   static const String _savedRemoteIdKey = 's11_saved_remote_id';
+  static const String _userCodeKey = 's11_user_code';
+
+  /// Batas tunggu balasan bind dari jam sebelum sisa handshake tetap dikirim.
+  static const Duration bindTimeout = Duration(seconds: 4);
 
   /// Primary Communication Service (Nordic UART Service)
   static final Guid primaryServiceUuid =
@@ -544,6 +594,11 @@ class S11BleService {
   String? get statusMessage => _statusMessage;
 
   String? _lastWriteError;
+
+  S11FrameAssembler _assembler = S11FrameAssembler();
+  int _verificationCode = 0;
+  Completer<bool>? _bindCompleter;
+  String? _userCode;
 
   S11SensorSnapshot _sensorSnapshot = const S11SensorSnapshot();
   S11SensorSnapshot get sensorSnapshot => _sensorSnapshot;
@@ -619,6 +674,7 @@ class S11BleService {
         : 'Mencari iklan BLE perangkat "$targetDeviceName"...';
     _notifyStateChanged();
 
+    String? notifyWarning;
     try {
       await _adapter.scanAndConnect(
         targetName: targetDeviceName,
@@ -641,14 +697,40 @@ class S11BleService {
           _statusMessage = 'Koneksi BLE ke $targetDeviceName terputus.';
           _notifyStateChanged();
         },
+        onWarning: (String warning) {
+          notifyWarning = warning;
+          _statusMessage = warning;
+          _notifyStateChanged();
+        },
+        onGattDiscovered: (String title, String details) {
+          _appendLog(
+            direction: 'GATT',
+            title: title,
+            packet: Uint8List(0),
+            transmittedOverBle: true,
+            customDetails: details,
+          );
+          _notifyStateChanged();
+        },
       );
 
-      // Segera setelah terhubung: jalankan sinkronisasi waktu otomatis (cmd = 2, key = 1).
-      // Battery Service 0x180F tidak dibaca otomatis saat konek agar tidak memicu auto-bonding.
+      // Urutan asli HryFine: verifikasi (0xF0) -> unlock (0xF1) -> info (0xF3)
+      // -> bind (cmd=3), semuanya digerakkan balasan jam (lihat _processFrame).
+      final bool bound = await _runAuthHandshake();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
       await syncTime();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await sendUserProfile();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await enableNotifySwitches();
+      if (!bound) {
+        notifyWarning ??=
+            'Jam belum menyelesaikan verifikasi/bind (cek Inspector [RX]).';
+      }
 
-      _statusMessage =
-          'Terhubung ke $_connectedDeviceName • Waktu tersinkron otomatis.';
+      _statusMessage = notifyWarning == null
+          ? 'Terhubung ke $_connectedDeviceName • Waktu & sakelar notifikasi aktif.'
+          : 'Terhubung ke $_connectedDeviceName • $notifyWarning';
       _notifyStateChanged();
     } catch (error) {
       _status = S11ConnectionStatus.error;
@@ -697,6 +779,113 @@ class S11BleService {
       successMessage: 'Sinkronisasi waktu berhasil dikirim ke S11.',
       previewMessage:
           'Paket Sync Waktu dibuat (${S11BleProtocol.toHexString(packet)}) — hubungkan S11 untuk kirim via GATT.',
+    );
+    _notifyStateChanged();
+    return packet;
+  }
+
+  /// Mengirim profil pengguna (`setProfile`, `cmd = 2, key = 4`), dikirim
+  /// HryFine segera setelah koneksi dan notify aktif.
+  Future<Uint8List> sendUserProfile() async {
+    final Uint8List packet = S11BleProtocol.buildSetProfilePacket();
+    final bool sent = await _sendPacket(
+      title: 'Set Profile (cmd=2, key=4)',
+      packet: packet,
+    );
+    _statusMessage = _buildTxStatusMessage(
+      sent: sent,
+      successMessage: 'Profil pengguna (cmd=2, key=4) terkirim ke S11.',
+      previewMessage:
+          'Paket Set Profile dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+    );
+    _notifyStateChanged();
+    return packet;
+  }
+
+  /// Mengirim paket permintaan fitur perangkat (`cmd = 25, key = 0`).
+  Future<Uint8List> requestDeviceFeatures() async {
+    final Uint8List packet = S11BleProtocol.buildGetDeviceFeaturesPacket();
+    final bool sent = await _sendPacket(
+      title: 'Get Device Features (cmd=25, key=0)',
+      packet: packet,
+    );
+    _statusMessage = _buildTxStatusMessage(
+      sent: sent,
+      successMessage: 'Permintaan fitur perangkat (cmd=25, key=0) terkirim.',
+      previewMessage:
+          'Paket Get Device Features dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+    );
+    _notifyStateChanged();
+    return packet;
+  }
+
+  /// Mengirim paket permintaan status koneksi Bluetooth (`cmd = 2, key = 60`).
+  Future<Uint8List> requestBtConnectStatus() async {
+    final Uint8List packet = S11BleProtocol.buildRequestBtConnectStatusPacket();
+    final bool sent = await _sendPacket(
+      title: 'Request BT Connect Status (cmd=2, key=60)',
+      packet: packet,
+    );
+    _statusMessage = _buildTxStatusMessage(
+      sent: sent,
+      successMessage: 'Permintaan status BT (cmd=2, key=60) terkirim.',
+      previewMessage:
+          'Paket Request BT Status dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+    );
+    _notifyStateChanged();
+    return packet;
+  }
+
+  /// Mengirim paket status pairing aktif HryFine (`cmd = 31, key = 2`).
+  Future<Uint8List> sendPairStatus({bool paired = true}) async {
+    final Uint8List packet =
+        S11BleProtocol.buildPairStatusPacket(paired: paired);
+    final bool sent = await _sendPacket(
+      title: 'Pair Status Active (cmd=31, key=2)',
+      packet: packet,
+    );
+    _statusMessage = _buildTxStatusMessage(
+      sent: sent,
+      successMessage: 'Pair Status Active (cmd=31, key=2) terkirim ke S11.',
+      previewMessage:
+          'Paket Pair Status dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+    );
+    _notifyStateChanged();
+    return packet;
+  }
+
+  /// Mengirim paket Pengaktif Sakelar Notifikasi (`cmd = 2, key = 7`) agar
+  /// smartwatch S11 mengaktifkan penerimaan Call, SMS, Telegram/Facebook, dan WhatsApp.
+  Future<Uint8List> enableNotifySwitches() async {
+    final Uint8List packet = S11BleProtocol.buildEnableNotifySwitchesPacket();
+    final bool sent = await _sendPacket(
+      title: 'Enable Notify Switch (cmd=2, key=7)',
+      packet: packet,
+    );
+    _statusMessage = _buildTxStatusMessage(
+      sent: sent,
+      successMessage: 'Sakelar notifikasi (cmd=2, key=7) diaktifkan di S11.',
+      previewMessage:
+          'Paket Enable Notify Switch dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+    );
+    _notifyStateChanged();
+    return packet;
+  }
+
+  /// Mengirim paket Cari Jam / Test Getar (`findBracelet`, `cmd = 2, key = 11`).
+  Future<Uint8List> testFindBracelet() async {
+    final Uint8List packet =
+        S11BleProtocol.buildFindBraceletPacket(vibrate: true);
+    final bool sent = await _sendPacket(
+      title: 'Find Watch / Test Getar (cmd=2, key=11)',
+      packet: packet,
+    );
+    _statusMessage = _buildTxStatusMessage(
+      sent: sent,
+      successMessage:
+          'Perintah Find Watch / Test Getar (key 11) terkirim ke S11.',
+      previewMessage:
+          'Paket Find Watch (key 11) siap (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
     );
     _notifyStateChanged();
     return packet;
@@ -767,6 +956,8 @@ class S11BleService {
     required String title,
     required Uint8List packet,
   }) async {
+    // HryFine menyisipkan checksum (indeks 3) pada setiap frame berheader 0xDF.
+    packet = S11BleProtocol.addSumCheck(packet);
     bool sentOverBle = false;
     _lastWriteError = null;
 
@@ -807,6 +998,120 @@ class S11BleService {
     if (parsed != null) {
       _sensorSnapshot = parsed;
     }
+
+    final Uint8List? frame = _assembler.feed(bytes);
+    if (frame != null) {
+      unawaited(_processFrame(frame));
+    }
+    _notifyStateChanged();
+  }
+
+  /// Mengirim paket verifikasi dan menunggu jam menyelesaikan rantai
+  /// verifikasi -> unlock -> info -> bind. Mengembalikan `true` jika bind di-ACK.
+  Future<bool> _runAuthHandshake() async {
+    _assembler = S11FrameAssembler();
+    final Random random = Random();
+    final List<int> code = List<int>.generate(
+      8,
+      (_) => '0123456789abcdef'.codeUnitAt(random.nextInt(16)),
+    );
+    _verificationCode = S11BleProtocol.verificationCodeOf(code);
+    final Completer<bool> completer = Completer<bool>();
+    _bindCompleter = completer;
+
+    await _sendPacket(
+      title: 'Verifikasi (cmd=0xF0, key=0)',
+      packet: S11BleProtocol.buildVerificationPacket(code),
+    );
+    return completer.future.timeout(bindTimeout, onTimeout: () => false);
+  }
+
+  Future<String> _ensureUserCode() async {
+    final String? cached = _userCode;
+    if (cached != null) return cached;
+    String? code;
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      code = prefs.getString(_userCodeKey);
+      if (code == null || code.length != 8) {
+        code = _randomHex8();
+        await prefs.setString(_userCodeKey, code);
+      }
+    } catch (_) {
+      code ??= _randomHex8();
+    }
+    _userCode = code;
+    return code;
+  }
+
+  static String _randomHex8() {
+    final Random random = Random();
+    return List<String>.generate(
+      8,
+      (_) => random.nextInt(16).toRadixString(16),
+    ).join();
+  }
+
+  /// Menangani frame lengkap dari jam, meniru `NotifyWriteUtils.dataHandle`/`handleAck`.
+  Future<void> _processFrame(Uint8List frame) async {
+    if (frame.isEmpty) return;
+
+    // ACK dari jam (0xFD): [FD,00,05,cs,cmd,key,paramHi,paramLo,status]
+    if (frame[0] == S11BleProtocol.ackResponseHeader) {
+      if (frame.length >= 9 &&
+          frame[4] == S11BleProtocol.cmdBindDevice &&
+          frame[8] == 1) {
+        final Completer<bool>? completer = _bindCompleter;
+        if (completer != null && !completer.isCompleted) {
+          completer.complete(true);
+        }
+      }
+      return;
+    }
+
+    if (frame[0] != S11BleProtocol.ackHeader || frame.length < 9) return;
+
+    final int cmd = frame[4];
+    final int key = frame[6];
+    if (!S11FrameAssembler.hasValidChecksum(frame)) {
+      await _sendPacket(
+        title: 'ACK gagal checksum (cmd=$cmd)',
+        packet: S11BleProtocol.buildAckPacket(
+            cmd: cmd, key: key, param: 3, status: 0),
+      );
+      return;
+    }
+
+    await _sendPacket(
+      title: 'ACK ke jam (cmd=$cmd, key=$key)',
+      packet: S11BleProtocol.buildAckPacket(cmd: cmd, key: key),
+    );
+
+    switch (cmd) {
+      case S11BleProtocol.cmdFirmwareQuery:
+        if (frame.length > 10 && frame[10] == _verificationCode) {
+          await _sendPacket(
+            title: 'Unlock (cmd=0xF1, key=0)',
+            packet: S11BleProtocol.buildUnlockPacket(),
+          );
+        } else {
+          _statusMessage = 'Verifikasi jam tidak cocok (RX ${S11BleProtocol.toHexString(frame)}).';
+        }
+        break;
+      case S11BleProtocol.cmdUnlock:
+        await _sendPacket(
+          title: 'Request Device Info (cmd=0xF3, key=0)',
+          packet: S11BleProtocol.buildDeviceInfoQueryPacket(),
+        );
+        break;
+      case S11BleProtocol.cmdDeviceInfoQuery:
+        final String userCode = await _ensureUserCode();
+        await _sendPacket(
+          title: 'Bind Device (cmd=3, key=0)',
+          packet: S11BleProtocol.buildBindDevicePacket(userCode),
+        );
+        break;
+    }
     _notifyStateChanged();
   }
 
@@ -815,6 +1120,7 @@ class S11BleService {
     required String title,
     required Uint8List packet,
     required bool transmittedOverBle,
+    String? customDetails,
   }) {
     _packetLogs.insert(
       0,
@@ -823,11 +1129,11 @@ class S11BleService {
         direction: direction,
         title: title,
         packet: packet,
-        hexString: S11BleProtocol.toHexString(packet),
+        hexString: customDetails ?? S11BleProtocol.toHexString(packet),
         transmittedOverBle: transmittedOverBle,
       ),
     );
-    if (_packetLogs.length > 25) {
+    if (_packetLogs.length > 40) {
       _packetLogs.removeLast();
     }
   }

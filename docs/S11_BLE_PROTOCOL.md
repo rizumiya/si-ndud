@@ -18,23 +18,43 @@ Dokumen ini merupakan hasil *reverse engineering* dari `HryFine_3.8.26.apk` (`co
 
 ---
 
-## 2. Format Pembungkus Paket Perintah (`getSendByte`)
+## 2. Format Frame (`IssuedUtil.getSendByte` + `NotifyWriteUtils.addSumCheck`)
 
-Setiap perintah yang dikirim dari HP ke `6e400002-b5a3-f393-e0a9-e50e24dcca9f` wajib dibungkus dengan **8-byte header** berikut (tanpa *checksum* di akhir paket):
+Sumber: decompile `com.lianhezhuli.hyfit.ble.IssuedUtil` dan `NotifyWriteUtils` (HryFine 3.8.26).
+`ACK_HEADER = -33` (**`0xDF`**), `ACK_RESPONSE_HEADER = -3` (`0xFD`), `PROTOCOL_VERSION = 1`.
+
+`getSendByte(cmd, key, payload)` menghasilkan array 8 byte + payload. Sebelum dikirim,
+`NotifyWriteUtils.write()` **menyisipkan byte checksum di indeks 3** untuk setiap frame
+berheader `0xDF`, sehingga frame yang benar-benar tampil di udara adalah:
 
 | Indeks Byte | Nilai / Rumus | Keterangan |
 | :--- | :--- | :--- |
-| `0` | `0xAB` | `ACK_HEADER` (Header tetap protokol HryFine) |
-| `1` | `((payload.length + 5) >> 8) & 0xFF` | Panjang frame setelah header (High Byte) |
-| `2` | `(payload.length + 5) & 0xFF` | Panjang frame setelah header (Low Byte) |
-| `3` | `cmd` | Command Group (contoh: `2` untuk pengaturan & notifikasi) |
-| `4` | `0x01` | `PROTOCOL_VERSION` |
-| `5` | `key` | Command ID spesifik (contoh: `1` = Waktu, `17` = Panggilan, `18` = Pesan) |
-| `6` | `(payload.length >> 8) & 0xFF` | Panjang `payload` murni (High Byte) |
-| `7` | `payload.length & 0xFF` | Panjang `payload` murni (Low Byte) |
-| `8 .. N` | `payload` | Isi data perintah dalam byte |
+| `0` | `0xDF` | `ACK_HEADER` |
+| `1` | `((payload.length + 5) >> 8) & 0xFF` | Panjang (High Byte); panjang total frame = nilai ini + 4 |
+| `2` | `(payload.length + 5) & 0xFF` | Panjang (Low Byte) |
+| `3` | `checksum` | Jumlah seluruh byte frame **tanpa** byte ini, `& 0xFF` |
+| `4` | `cmd` | Command group (mis. `2` = pengaturan & notifikasi) |
+| `5` | `0x01` | `PROTOCOL_VERSION` |
+| `6` | `key` | Command ID spesifik |
+| `7` | `(payload.length >> 8) & 0xFF` | Panjang payload (High Byte) |
+| `8` | `payload.length & 0xFF` | Panjang payload (Low Byte) |
+| `9 .. N` | `payload` | Isi perintah |
 
-*(Catatan: Untuk perintah tanpa payload (`payload.length == 0`), array 8 byte yang dikirim adalah `[0xAB, 0x00, 0x05, cmd, 0x01, key, 0x00, 0x00]`).*
+Contoh (Get Device Features, tanpa payload): `DF 00 05 FE 19 01 00 00 00`
+(`0xDF + 0x05 + 0x19 + 0x01 = 0xFE`). Frame lebih dari 20 byte dipecah per 20 byte
+(jeda 20 ms), ditulis dengan **Write Without Response**.
+
+> **Penting:** tanpa checksum dan header `0xDF`, jam hanya membalas ACK berisi nilai
+> acak dan tidak menjalankan perintah apa pun. Header `0xAB` yang dipakai di versi
+> awal dokumen ini **salah**.
+
+**Frame ACK dari app ke jam** (`AckPackageConfigUtils.configAck(cmd, key, param, status)`):
+`FD 00 05 CS cmd key paramHi paramLo status`, `CS` = jumlah 9 byte (dengan `CS = 0`) `& 0xFF`.
+App meng-ACK setiap frame data valid dari jam dengan `param = 0`, `status = 1`
+(checksum gagal: `param = 3`, `status = 0`).
+
+**ACK dari jam ke app** (header `0xFD`, 9 byte): `cmd = data[4]`, `key = data[5]`,
+sukses jika `data[8] == 1`.
 
 ---
 
@@ -85,6 +105,62 @@ Digunakan untuk meneruskan panggilan masuk **WhatsApp** (`com.whatsapp` dengan k
 * `payload[2..]`: Nama kontak atau nomor penelepon dalam encoding **UTF-8**.
 
 
+### D. Pengaktif Sakelar Notifikasi (`SettingIssuedUtils.settingNotify`, `cmd = 2`, `key = 7`)
+
+Perintah ini **dikirim setelah sinkronisasi waktu (`key = 1`)** setiap kali koneksi BLE terbentuk, agar firmware smartwatch S11 mengizinkan penerimaan push notifikasi pesan (`key = 18`) dan panggilan masuk (`key = 17`).
+
+* **Total Panjang Payload:** `11 byte` (switch bitmask, `1` = aktif, `0` = nonaktif)
+* **Pemetaan Indeks Payload:**
+  * `payload[0]`: `1` — Call (Panggilan Masuk)
+  * `payload[1]`: `1` — SMS
+  * `payload[2]`: `0` — Reserved / Aplikasi lain
+  * `payload[3]`: `0` — Reserved / Aplikasi lain
+  * `payload[4]`: `1` — Facebook *(juga mengaktifkan slot Telegram di aplikasi ini)*
+  * `payload[5..7]`: `0, 0, 0`
+  * `payload[8]`: `1` — WhatsApp
+  * `payload[9..10]`: `0, 0`
+* **Array Payload:** `[1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0]`
+* **Frame Lengkap (19 byte):**
+  `DF 00 10 CS 02 01 07 00 0B 01 01 00 00 01 00 00 00 01 00 00` (`CS` = checksum)
+
+### E. Handshake Autentikasi & Bind (wajib sebelum perintah lain)
+
+Sumber: `MBleManager.onServicesDiscovered` / `onNotificationStateUpdate` dan
+`NotifyWriteUtils.dataHandle`. Jam **tidak menjalankan perintah** sebelum rantai ini selesai.
+
+Urutan koneksi HryFine: `requestMtu(min(28, maxMtu))` → tunggu 1 detik → aktifkan notify
+`6e400003` (tulis CCCD `0x2902`) → rantai di bawah. Semua paket DF memakai checksum (bagian 2).
+
+1. **Verifikasi (`cmd = 0xF0`, `key = 0`)** — app mengirim payload 8 karakter ASCII acak
+   (hex dari UUID). Kode yang diharapkan: `sum(b ^ 0xFF) & 0xFF` atas 8 byte itu.
+2. Jam membalas frame `cmd = 0xF0`. Jika `data[10] == kode`, app mengirim
+   **Unlock (`cmd = 0xF1`, `key = 0`, payload `[0]`)**.
+3. Jam membalas `cmd = 0xF1` → app mengirim **Device Info (`cmd = 0xF3`, `key = 0`)**.
+4. Jam membalas `cmd = 0xF3` (versi firmware + nama proyek) → app mengirim
+   **Bind (`cmd = 3`, `key = 0`, payload kode pengguna 8 karakter ASCII)**. Kode ini
+   dibuat sekali lalu disimpan permanen (HryFine: `SHAREDPREFERENCES_USERID_CODE`).
+5. Jam meng-ACK `cmd = 3` (`data[8] == 1`) → handshake selesai.
+
+Setelah itu aplikasi ini mengirim: **Sync Waktu** (`cmd 2, key 1`), **Set Profile**
+(`cmd 2, key 4`), dan **Enable Notify Switches** (`cmd 2, key 7`), masing-masing berjeda 150 ms.
+Jika jam tidak menyelesaikan bind dalam 4 detik, paket-paket itu tetap dikirim dan status
+menampilkan peringatan.
+
+**Set Profile (`cmd = 2`, `key = 4`, 4 byte payload):**
+`[(gender << 7) + age, height >> 1, ((height & 1) << 7) + (weight >> 3), (weight & 7) << 5]`
+
+> Paket "Pair Status (`cmd = 31`, `key = 2`)", "Get Device Features (`cmd = 25`)" dan
+> "Request BT Connect Status (`key = 60`)" **bukan** bagian handshake HryFine dan tidak
+> dikirim otomatis lagi.
+
+### F. Catatan Push Panggilan (`key = 17`)
+
+HryFine hanya mengirim `androidCall` bila `!isBLE3 || isPushCall`. Flag ini berasal dari
+pembacaan karakteristik **`0x2A28`** (service `0x180A`): `isBLE3 = (data[1] & 0x80) != 0`,
+`isPushCall = (data[14] & 0x20) != 0`. Jika jam menandai tidak mendukung push panggilan
+lewat BLE, panggilan dikelola lewat Bluetooth klasik dan paket `key = 17` tidak akan
+menampilkan apa pun di jam.
+
 ---
 
 ## 4. Parser Data Kesehatan Masuk (Smartwatch $\rightarrow$ HP)
@@ -92,9 +168,10 @@ Digunakan untuk meneruskan panggilan masuk **WhatsApp** (`com.whatsapp` dengan k
 Data diterima melalui listener pada Characteristic `6e400003-b5a3-f393-e0a9-e50e24dcca9f`.
 
 1. **Validasi Header & Ekstraksi Payload Sensor (`bArr2`):**
-* Periksa `data[0] == 0xAB` dan panjang minimal `10 byte`.
+* Frame data jam berheader `0xDF` (panjang total = field panjang + 4) dan dapat terpecah beberapa notifikasi; perakit frame harus menggabungkannya. Validasi checksum (indeks 3) sebelum memproses, lalu kirim ACK (`FD ...`).
+* Periksa panjang minimal `10 byte`; `cmd = data[4]`, `key = data[6]`, payload mulai indeks `9`.
 * Panjang isi sensor: `int contentLen = ((data[1] & 0xFF) << 8 | (data[2] & 0xFF)) - 5` *(little-endian/big-endian disesuaikan dengan urutan `HexUtil.byte2IntLR(data[1], data[2])`: `(data[1] & 0xFF) + ((data[2] & 0xFF) << 8)` jika little-endian, atau big-endian sesuai header `getSendByte`; verifikasi log hex mentah saat testing)*.
-* Jenis data ditentukan oleh `int dataType = data[6] & 0xFF`.
+* Jenis data ditentukan oleh `int dataType = data[6] & 0xFF` (indeks sudah memperhitungkan checksum).
 * Potong array sensor `sensorData` mulai dari indeks ke-`9` (`data.sublist(9)`).
 
 
