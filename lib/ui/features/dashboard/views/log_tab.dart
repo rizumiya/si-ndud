@@ -4,28 +4,89 @@ import '../../../../domain/models/s11_models.dart';
 import '../../../core/app_theme.dart';
 import '../../../core/ui_helpers.dart';
 import '../../../core/widgets.dart';
+import '../../band/views/band_widgets.dart';
+import '../../band/views/range_screen.dart';
 import '../view_models/s11_dashboard_view_model.dart';
 
-/// Peralatan pengembang: eksperimen panggilan dan inspector paket BLE.
-class LogTab extends StatelessWidget {
-  const LogTab({super.key, required this.viewModel});
+/// Alat pengembang (dibuka dari Profil): riwayat koneksi, eksperimen panggilan,
+/// dan inspector paket BLE. Bukan menu utama.
+class LogScreen extends StatelessWidget {
+  const LogScreen({super.key, required this.viewModel});
 
   final S11DashboardViewModel viewModel;
 
   @override
   Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: viewModel,
+      builder: (BuildContext context, _) {
+        return Scaffold(
+          appBar: AppBar(title: const Text('Log & eksperimen')),
+          body: _content(context),
+        );
+      },
+    );
+  }
+
+  Widget _content(BuildContext context) {
     final List<S11PacketLog> logs = viewModel.packetLogs;
+    final List<String> history = viewModel.connectionHistory;
     final bool enabled = viewModel.isConnected;
 
     return ListView(
-      primary: false,
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
       children: [
-        const Text(
-          'Log & eksperimen',
-          style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
+        SoftCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const SectionLabel('Riwayat koneksi'),
+              const SizedBox(height: 8),
+              if (history.isEmpty)
+                const Text(
+                  'Belum ada catatan.',
+                  style: TextStyle(fontSize: 12.5, color: AppTheme.inkMuted),
+                )
+              else
+                for (final String line in history.take(40))
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 2),
+                    child: Text(
+                      line,
+                      key: const Key('connection_history_line'),
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.5,
+                        color: AppTheme.ink,
+                      ),
+                    ),
+                  ),
+            ],
+          ),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 16),
+        SettingsGroup(
+          title: 'Eksperimen',
+          children: [
+            NavRow(
+              key: const Key('dev_hand_raise'),
+              icon: Icons.front_hand_rounded,
+              background: AppTheme.sun,
+              foreground: AppTheme.sunDeep,
+              title: 'Angkat tangan, layar menyala',
+              subtitle: 'Ditahan: S11 tidak menjawab perintah ini',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => RangeScreen(
+                    viewModel: viewModel,
+                    kind: RangeKind.handRaise,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
         SoftCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,

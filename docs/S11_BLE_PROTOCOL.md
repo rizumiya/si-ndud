@@ -149,6 +149,10 @@ Urutan koneksi HryFine: `requestMtu(min(28, maxMtu))` → tunggu 1 detik → akt
    dibuat sekali lalu disimpan permanen (HryFine: `SHAREDPREFERENCES_USERID_CODE`).
 5. Jam meng-ACK `cmd = 3` (`data[8] == 1`) → handshake selesai.
 
+> **S11 tidak membalas verifikasi `0xF0`** (hanya meng-ACK), sehingga rantai berhenti di langkah 1,
+> tetapi jam tetap menerima semua perintah. Aplikasi menunggu 2 detik lalu melanjutkan tanpa
+> peringatan bila verifikasi sudah di-ACK.
+
 Setelah itu aplikasi ini mengirim: **Sync Waktu** (`cmd 2, key 1`), **Set Profile**
 (`cmd 2, key 4`), dan **Enable Notify Switches** (`cmd 2, key 7`), masing-masing berjeda 150 ms.
 Jika jam tidak menyelesaikan bind dalam 4 detik, paket-paket itu tetap dikirim dan status
@@ -168,6 +172,36 @@ pembacaan karakteristik **`0x2A28`** (service `0x180A`): `isBLE3 = (data[1] & 0x
 `isPushCall = (data[14] & 0x20) != 0`. Jika jam menandai tidak mendukung push panggilan
 lewat BLE, panggilan dikelola lewat Bluetooth klasik dan paket `key = 17` tidak akan
 menampilkan apa pun di jam.
+
+---
+
+### G. Pengaturan Band (`SettingIssuedUtils`, semua `cmd = 2`)
+
+| Fitur | `key` | Payload |
+| :--- | :---: | :--- |
+| Alarm | `2` | 5 byte per alarm: `[(y-2000)<<2 + m>>2, (m&3)<<6 + d<<1 + h>>4, (h&15)<<4 + min>>2, (min&3)<<6 + slot<<3, mask]`; daftar kosong = hapus semua |
+| Pengingat duduk lama | `5` | `[lewatiMakanSiang, aktif, ambangHi, ambangLo, (menit-30)/15, jamMulai, jamAkhir, mask]` |
+| Tangan pemakaian | `6` | `[1 = kiri, 2 = kanan]` |
+| Mode hemat daya | `cmd = 26, key = 9` | `[0/1]` (`settingPowerSave`; `cmd 2 key 8` tidak dijawab S11) |
+| Angkat tangan, layar menyala | `9` (+ `58`) | `[aktif, mulaiHi, mulaiLo, akhirHi, akhirLo]` lalu `key 58 = [sepanjang hari]`. **Tidak dijawab S11** (tidak ada di menu HryFine untuk S11); ditahan di menu eksperimen |
+| Pemantauan tidur | `15` | sama dengan angkat tangan |
+| Jangan ganggu | `20` | sama dengan angkat tangan |
+| HR otomatis | `22` | `[aktif, 0, selangHi, selangLo, mulaiHi, mulaiLo, akhirHi, akhirLo]` |
+| Format jam | `26` | `[0 = 24 jam, 1 = 12 jam]` |
+| Pengingat air minum | `33` | `[lewatiMakanSiang, aktif, menit/15, jamMulai, jamAkhir, mask]` |
+| Kembalikan pabrik | `cmd = 13` | tanpa payload |
+| Lepaskan perangkat | `cmd = 4` | tanpa payload |
+
+`mask` hari = 7 bit, bit 0 = Senin ... bit 6 = Minggu; `127` = setiap hari, `31` = hari kerja,
+`0` = sekali (`ReportUtils.getReport`). Pengaturan yang belum pernah diubah pengguna tidak dikirim.
+
+Jam meng-ACK (`FD`, status `1`) setiap perintah yang didukungnya; perintah yang tidak didukung
+dibiarkan tanpa jawaban. Aplikasi menunggu ACK sebentar dan memberi tahu bila jam tidak menjawab.
+Nama pengguna dikirim lewat `key = 36`: `[panjang, UTF-8]` (maks. 16 byte).
+
+**Pesan aplikasi diteruskan** memakai `messagePush` (`key = 18`): payload
+`[tipe, 0, 0, "judul:isi" UTF-8 ≤ 196 byte]`, tipe `1` SMS, `8` WhatsApp, `21` Telegram.
+Emoji dan karakter kontrol dibuang karena layar jam tidak menampilkannya.
 
 ---
 
@@ -217,3 +251,21 @@ Karena Android membatasi pembacaan notifikasi aplikasi lain dari proses latar be
 
 
 2. **Komunikasi ke Flutter:** Menggunakan `MethodChannel` / `EventChannel` (atau langsung mengantrekan paket byte ke service BLE Android native agar notifikasi tetap terkirim ke jam meskipun UI Flutter sedang tertutup).
+
+---
+
+## 6. Koneksi Latar Belakang
+
+Engine Flutter dibuat di `S11Application` (`S11Engine.kt`) dan dipertahankan oleh
+`MainActivity` (`getCachedEngineId`, `shouldDestroyEngineWithHost = false`), sehingga logika
+Dart (koneksi BLE, penerusan notifikasi) tidak bergantung pada Activity. `main()` memulai
+koneksi ke jam tersimpan tanpa menunggu UI.
+
+* `S11ConnectionService`: layanan foreground (`connectedDevice`) agar proses tidak dimatikan
+  saat aplikasi ditutup dari recent apps; notifikasinya menampilkan status/baterai.
+* `S11NotificationListener`: meneruskan notifikasi Android ke Dart (`s11/notifications`);
+  Dart memilih Telegram, WhatsApp, dan SMS sesuai sakelar. Butuh izin "Akses notifikasi".
+* Sambung ulang otomatis: saat aplikasi dibuka/kembali aktif dan tiap 20 detik bila jam
+  terputus tanpa sengaja; berhenti bila pengguna memutus koneksi atau melepas perangkat.
+* HP dengan manajemen baterai agresif (Xiaomi/HyperOS) perlu "Tanpa batasan" dan
+  "Mulai otomatis" (lihat halaman Latar belakang & izin di aplikasi).

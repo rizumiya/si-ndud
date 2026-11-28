@@ -6,9 +6,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../domain/models/band_settings.dart';
 import '../../domain/models/s11_models.dart';
 import '../../domain/models/user_profile.dart';
 import '../protocol/s11_ble_protocol.dart';
+import 'notification_forwarder.dart' show ForwardedApp;
 
 /// Abstraksi operasi BLE tingkat rendah agar `S11BleService` dapat berjalan
 /// di perangkat fisik menggunakan `FlutterBluePlus` sekaligus dapat diuji
@@ -72,6 +74,17 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     void Function(String warning)? onWarning,
     void Function(String title, String details)? onGattDiscovered,
   }) async {
+    // Saat proses baru dimulai, status adapter bisa belum diketahui. Tunggu sampai aktif
+    // agar sambung otomatis di cold start tidak gagal.
+    try {
+      await FlutterBluePlus.adapterState
+          .where((BluetoothAdapterState state) => state == BluetoothAdapterState.on)
+          .first
+          .timeout(const Duration(seconds: 8));
+    } on TimeoutException {
+      throw StateError('Bluetooth belum aktif.');
+    }
+
     await _cancelScanSubscription();
 
     final String normalizedTarget = targetName.trim().toUpperCase();
@@ -331,7 +344,7 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
       try {
         await _notifyCharacteristic!.setNotifyValue(true);
       } catch (error) {
-        onWarning?.call('Gagal mengaktifkan notify 6e400003: $error');
+        onWarning?.call('Jam tersambung, tetapi pembaruan data dari jam belum aktif.');
       }
     }
 
@@ -621,6 +634,73 @@ class S11BleService {
     _batteryPollTimer = null;
   }
 
+  /// Sakelar notifikasi yang dikirim ke jam (diatur dari halaman Pengingat pesan).
+  NotifyToggles notifyToggles = const NotifyToggles();
+
+  /// Dipanggil sekali per koneksi setelah handshake & sinkron awal selesai
+  /// (mis. untuk mengirim pengaturan band yang tersimpan).
+  Future<void> Function()? onSessionReady;
+
+  /// Mengirim paket pengaturan dan mencatatnya di Inspector. `true` jika terkirim lewat BLE.
+  ///
+  /// Menunggu jawaban (ACK) jam sebentar. Bila jam diam saja, fitur itu kemungkinan
+  /// tidak didukung jam. Dengan [waitForAck] `false` paket hanya dikirim.
+  Future<BandSendResult> sendBandPacket(
+    String title,
+    Uint8List packet, {
+    bool waitForAck = true,
+  }) async {
+    if (!isConnected) return BandSendResult.notConnected;
+    // [packet] belum bercheksum: cmd di indeks 3, key di indeks 5.
+    final int waiterKey = (packet[3] << 8) | packet[5];
+    Completer<bool>? waiter;
+    if (waitForAck) {
+      waiter = Completer<bool>();
+      _ackWaiters[waiterKey] = waiter;
+    }
+    final bool sent = await _sendPacket(title: title, packet: packet);
+    if (!sent) {
+      _ackWaiters.remove(waiterKey);
+      return BandSendResult.notConnected;
+    }
+    if (waiter == null) return BandSendResult.acknowledged;
+    final bool ok = await waiter.future.timeout(
+      const Duration(milliseconds: 1500),
+      onTimeout: () => false,
+    );
+    _ackWaiters.remove(waiterKey);
+    if (!ok) _event('Jam tidak menjawab: $title');
+    return ok ? BandSendResult.acknowledged : BandSendResult.noReply;
+  }
+
+  /// Meneruskan notifikasi aplikasi HP ke jam (`messagePush`, `key = 18`).
+  Future<bool> sendAppNotification(
+    ForwardedApp app,
+    String title,
+    String content,
+  ) async {
+    if (!isConnected) return false;
+    final Uint8List packet = S11BleProtocol.buildForwardedMessagePacket(
+      appType: app.appType,
+      title: title,
+      content: content,
+    );
+    return _sendPacket(
+      title: 'Notifikasi ${app.label} (cmd=2, key=18, tipe=${app.appType})',
+      packet: packet,
+    );
+  }
+
+  /// Menerima catatan peristiwa koneksi (untuk riwayat koneksi di aplikasi).
+  void Function(String event)? onConnectionEvent;
+
+  void _event(String text) => onConnectionEvent?.call(text);
+
+  /// Mencatat setiap frame masuk selama handshake agar penyebab kegagalan bind terlihat.
+  bool _traceFrames = false;
+
+  static String _hex2(int v) => (v & 0xFF).toRadixString(16).padLeft(2, '0').toUpperCase();
+
   S11UserProfile? _userProfile;
 
   /// Profil pengguna dari pendaftaran; dikirim ke jam lewat `setProfile`.
@@ -639,7 +719,7 @@ class S11BleService {
   static const String _userCodeKey = 's11_user_code';
 
   /// Batas tunggu balasan bind dari jam sebelum sisa handshake tetap dikirim.
-  static const Duration bindTimeout = Duration(seconds: 4);
+  static const Duration bindTimeout = Duration(seconds: 2);
 
   /// Primary Communication Service (Nordic UART Service)
   static final Guid primaryServiceUuid =
@@ -690,6 +770,8 @@ class S11BleService {
   S11FrameAssembler _assembler = S11FrameAssembler();
   int _verificationCode = 0;
   Completer<bool>? _bindCompleter;
+  bool _verificationAcked = false;
+  final Map<int, Completer<bool>> _ackWaiters = <int, Completer<bool>>{};
   Completer<bool>? _featureAckCompleter;
   bool _pendingHistorySync = false;
   String? _userCode;
@@ -764,8 +846,9 @@ class S11BleService {
         ? S11ConnectionStatus.connecting
         : S11ConnectionStatus.scanning;
     _statusMessage = hasSavedMac
-        ? 'Menghubungkan langsung ke MAC tersimpan ($_savedDeviceId)...'
-        : 'Mencari iklan BLE perangkat "$targetDeviceName"...';
+        ? 'Menyambungkan ke jam...'
+        : 'Mencari jam di sekitar...';
+    _event(hasSavedMac ? 'Mencoba menyambung ke jam tersimpan' : 'Mencari jam di sekitar');
     _notifyStateChanged();
 
     String? notifyWarning;
@@ -779,8 +862,8 @@ class S11BleService {
           _connectedDeviceId = deviceId;
           _connectedDeviceName = deviceName;
           _status = S11ConnectionStatus.connected;
-          _statusMessage =
-              'Terhubung ke $deviceName ($deviceId). Menjalankan auto-sync waktu...';
+          _statusMessage = 'Terhubung ke $deviceName. Menyiapkan jam...';
+          _event('Tersambung ke $deviceName');
           unawaited(_persistSavedDeviceId(deviceId));
           _notifyStateChanged();
         },
@@ -789,7 +872,8 @@ class S11BleService {
           _stopBatteryPolling();
           _status = S11ConnectionStatus.disconnected;
           _connectedDeviceId = null;
-          _statusMessage = 'Koneksi BLE ke $targetDeviceName terputus.';
+          _statusMessage = 'Koneksi ke jam terputus.';
+          _event('Koneksi terputus');
           _notifyStateChanged();
         },
         onWarning: (String warning) {
@@ -825,19 +909,31 @@ class S11BleService {
       await syncHealthData();
       unawaited(readBatteryLevel(silent: true));
       _startBatteryPolling();
-      if (!bound) {
+      final Future<void> Function()? ready = onSessionReady;
+      if (ready != null) {
+        await ready();
+      }
+      _traceFrames = false;
+      _event(bound
+          ? 'Verifikasi jam berhasil'
+          : (_verificationAcked
+              ? 'Jam menerima perintah tanpa verifikasi (normal untuk S11)'
+              : 'Jam belum menjawab sama sekali'));
+      if (!bound && !_verificationAcked) {
         notifyWarning ??=
-            'Jam belum menyelesaikan verifikasi/bind (cek Inspector [RX]).';
+            'Jam belum merespons sepenuhnya. Jika ada fitur yang tidak jalan, coba hubungkan ulang.';
       }
 
       _statusMessage = notifyWarning == null
-          ? 'Terhubung ke $_connectedDeviceName • Waktu & sakelar notifikasi aktif.'
-          : 'Terhubung ke $_connectedDeviceName • $notifyWarning';
+          ? 'Terhubung ke $_connectedDeviceName. Waktu dan data jam sudah disinkronkan.'
+          : 'Terhubung ke $_connectedDeviceName. $notifyWarning';
+      _event('Siap: data jam disinkronkan');
       _notifyStateChanged();
     } catch (error) {
       _status = S11ConnectionStatus.error;
       _statusMessage =
-          'Tidak dapat terhubung ke "$targetDeviceName": $error';
+          'Tidak dapat terhubung ke jam. Pastikan Bluetooth aktif dan jam berada di dekat HP.';
+      _event('Gagal menyambung: $error');
       _notifyStateChanged();
     }
   }
@@ -848,7 +944,8 @@ class S11BleService {
     await _adapter.disconnect();
     _status = S11ConnectionStatus.disconnected;
     _connectedDeviceId = null;
-    _statusMessage = 'Terputus dari perangkat S11.';
+    _statusMessage = 'Koneksi diputus.';
+    _event('Koneksi diputus oleh pengguna');
     _notifyStateChanged();
   }
 
@@ -863,7 +960,7 @@ class S11BleService {
       return level;
     } catch (error) {
       if (!silent) {
-        _statusMessage = 'Gagal membaca baterai (0x180F): $error';
+        _statusMessage = 'Baterai jam belum bisa dibaca.';
         _notifyStateChanged();
       }
       return null;
@@ -881,9 +978,8 @@ class S11BleService {
     _lastTimeSync = timestamp;
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Sinkronisasi waktu berhasil dikirim ke S11.',
-      previewMessage:
-          'Paket Sync Waktu dibuat (${S11BleProtocol.toHexString(packet)}) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Waktu jam sudah disamakan dengan HP.',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -905,11 +1001,16 @@ class S11BleService {
       title: 'Set Profile (cmd=2, key=4)',
       packet: packet,
     );
+    if (profile != null && profile.name.trim().isNotEmpty) {
+      await _sendPacket(
+        title: 'Nama Pengguna (cmd=2, key=36)',
+        packet: S11BleProtocol.buildUserNamePacket(profile.name),
+      );
+    }
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Profil pengguna (cmd=2, key=4) terkirim ke S11.',
-      previewMessage:
-          'Paket Set Profile dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Data diri dikirim ke jam.',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -924,9 +1025,8 @@ class S11BleService {
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Permintaan fitur perangkat (cmd=25, key=0) terkirim.',
-      previewMessage:
-          'Paket Get Device Features dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Memeriksa fitur jam...',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -941,9 +1041,8 @@ class S11BleService {
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Permintaan status BT (cmd=2, key=60) terkirim.',
-      previewMessage:
-          'Paket Request BT Status dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Memeriksa status Bluetooth jam...',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -959,9 +1058,8 @@ class S11BleService {
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Pair Status Active (cmd=31, key=2) terkirim ke S11.',
-      previewMessage:
-          'Paket Pair Status dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Status pairing dikirim ke jam.',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -970,16 +1068,20 @@ class S11BleService {
   /// Mengirim paket Pengaktif Sakelar Notifikasi (`cmd = 2, key = 7`) agar
   /// smartwatch S11 mengaktifkan penerimaan Call, SMS, dan WhatsApp.
   Future<Uint8List> enableNotifySwitches() async {
-    final Uint8List packet = S11BleProtocol.buildEnableNotifySwitchesPacket();
+    final Uint8List packet = S11BleProtocol.buildEnableNotifySwitchesPacket(
+      call: notifyToggles.call,
+      sms: notifyToggles.sms,
+      whatsapp: notifyToggles.whatsapp,
+      telegram: notifyToggles.telegram,
+    );
     final bool sent = await _sendPacket(
       title: 'Enable Notify Switch (cmd=2, key=7)',
       packet: packet,
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Sakelar notifikasi (cmd=2, key=7) diaktifkan di S11.',
-      previewMessage:
-          'Paket Enable Notify Switch dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Pengaturan notifikasi dikirim ke jam.',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -987,17 +1089,20 @@ class S11BleService {
 
   /// Sakelar notifikasi versi baru (`cmd = 2, key = 34`) termasuk Telegram asli.
   Future<Uint8List> enableNewNotifySwitches() async {
-    final Uint8List packet =
-        S11BleProtocol.buildEnableNewNotifySwitchesPacket();
+    final Uint8List packet = S11BleProtocol.buildEnableNewNotifySwitchesPacket(
+      call: notifyToggles.call,
+      sms: notifyToggles.sms,
+      whatsapp: notifyToggles.whatsapp,
+      telegram: notifyToggles.telegram,
+    );
     final bool sent = await _sendPacket(
       title: 'Enable Notify Switch Baru (cmd=2, key=34)',
       packet: packet,
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Sakelar notifikasi baru (cmd=2, key=34) dikirim ke S11.',
-      previewMessage:
-          'Paket Notify Switch Baru dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Pengaturan notifikasi dikirim ke jam.',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -1013,10 +1118,8 @@ class S11BleService {
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage:
-          'Perintah Find Watch / Test Getar (key 11) terkirim ke S11.',
-      previewMessage:
-          'Paket Find Watch (key 11) siap (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Jam seharusnya bergetar sekarang.',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -1037,9 +1140,8 @@ class S11BleService {
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Notifikasi Telegram terkirim ke S11.',
-      previewMessage:
-          'Paket Telegram siap (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Pesan contoh dikirim ke jam.',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -1062,10 +1164,8 @@ class S11BleService {
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage:
-          'Push Panggilan WhatsApp ($actionLabel, key 17) terkirim ke S11.',
-      previewMessage:
-          'Paket Panggilan WhatsApp ($actionLabel, key 17) siap (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Tes panggilan dikirim ke jam.',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -1078,7 +1178,7 @@ class S11BleService {
   }) {
     if (sent) return successMessage;
     if (_lastWriteError != null) {
-      return 'Gagal mengirim paket ke S11: $_lastWriteError';
+      return 'Gagal mengirim ke jam. Coba hubungkan ulang.';
     }
     return previewMessage;
   }
@@ -1113,14 +1213,12 @@ class S11BleService {
     if (rawData.isEmpty) return;
 
     final Uint8List bytes = Uint8List.fromList(rawData);
-    final String hex = S11BleProtocol.toHexString(bytes);
     _appendLog(
       direction: 'RX',
       title: 'Notify 6e400003 (${bytes.length} byte)',
       packet: bytes,
       transmittedOverBle: true,
     );
-    _statusMessage = 'RX 6e400003: $hex';
 
     final Uint8List? frame = _assembler.feed(bytes);
     if (frame != null) {
@@ -1140,9 +1238,8 @@ class S11BleService {
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Permintaan data kesehatan terkirim ke S11.',
-      previewMessage:
-          'Paket sinkron kesehatan dibuat — hubungkan S11 untuk kirim via GATT.',
+      successMessage: 'Mengambil data kesehatan dari jam...',
+      previewMessage: 'Jam belum terhubung. Hubungkan jam dulu, lalu coba lagi.',
     );
     _notifyStateChanged();
     return packet;
@@ -1201,6 +1298,9 @@ class S11BleService {
       (_) => '0123456789abcdef'.codeUnitAt(random.nextInt(16)),
     );
     _verificationCode = S11BleProtocol.verificationCodeOf(code);
+    _traceFrames = true;
+    _verificationAcked = false;
+    _event('Kirim verifikasi ke jam');
     final Completer<bool> completer = Completer<bool>();
     _bindCompleter = completer;
 
@@ -1241,8 +1341,29 @@ class S11BleService {
   Future<void> _processFrame(Uint8List frame) async {
     if (frame.isEmpty) return;
 
+    if (_traceFrames && frame.length >= 9) {
+      if (frame[0] == S11BleProtocol.ackResponseHeader) {
+        _event('Jawaban jam: cmd=${_hex2(frame[4])} key=${frame[5]} status=${frame[8]}');
+      } else if (frame[0] == S11BleProtocol.ackHeader) {
+        _event('Jam mengirim: cmd=${_hex2(frame[4])} key=${frame[6]} (${frame.length} byte)');
+      }
+    }
+
     // ACK dari jam (0xFD): [FD,00,05,cs,cmd,key,paramHi,paramLo,status]
     if (frame[0] == S11BleProtocol.ackResponseHeader) {
+      if (frame.length >= 9) {
+        // Bangunkan pengirim pengaturan yang menunggu jawaban jam ini.
+        final Completer<bool>? waiter = _ackWaiters[(frame[4] << 8) | frame[5]];
+        if (waiter != null && !waiter.isCompleted) waiter.complete(frame[8] == 1);
+        if (frame[4] == S11BleProtocol.cmdFirmwareQuery && frame[8] == 1) {
+          _verificationAcked = true;
+        }
+      }
+      if (frame.length >= 9 && frame[4] == S11BleProtocol.cmdSettingsAndNotification && frame[8] != 1) {
+        _statusMessage =
+            'Jam tidak menerima salah satu pengaturan. Fitur ini mungkin tidak didukung jam.';
+        _event('Jam menolak pengaturan (key ${frame[5]})');
+      }
       if (frame.length >= 9 && frame[4] == S11BleProtocol.cmdDeviceInfo && frame[8] == 1) {
         final Completer<bool>? featureAck = _featureAckCompleter;
         if (featureAck != null && !featureAck.isCompleted) {
@@ -1308,7 +1429,8 @@ class S11BleService {
             packet: S11BleProtocol.buildUnlockPacket(),
           );
         } else {
-          _statusMessage = 'Verifikasi jam tidak cocok (RX ${S11BleProtocol.toHexString(frame)}).';
+          _statusMessage = 'Jam belum lolos verifikasi. Coba hubungkan ulang.';
+          _event('Verifikasi jam tidak cocok (dapat ${frame.length > 10 ? frame[10] : -1}, harusnya $_verificationCode)');
         }
         break;
       case S11BleProtocol.cmdUnlock:
@@ -1319,6 +1441,7 @@ class S11BleService {
         break;
       case S11BleProtocol.cmdDeviceInfoQuery:
         final String userCode = await _ensureUserCode();
+        _event('Kirim bind ke jam');
         await _sendPacket(
           title: 'Bind Device (cmd=3, key=0)',
           packet: S11BleProtocol.buildBindDevicePacket(userCode),

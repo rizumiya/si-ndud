@@ -5,7 +5,11 @@ import '../../../core/app_controller.dart';
 import '../../../core/app_theme.dart';
 import '../../../core/ui_helpers.dart';
 import '../../../core/widgets.dart';
+import '../../band/views/background_screen.dart';
+import '../../band/views/band_settings_screen.dart';
 import '../../profile/views/profile_form.dart';
+import '../../band/views/band_widgets.dart';
+import 'log_tab.dart';
 import '../view_models/s11_dashboard_view_model.dart';
 
 class ProfileTab extends StatelessWidget {
@@ -158,6 +162,50 @@ class ProfileTab extends StatelessWidget {
               ],
             ],
           ),
+        ),
+        const SizedBox(height: 16),
+        SettingsGroup(
+          children: [
+            NavRow(
+              key: const Key('open_band_settings'),
+              icon: Icons.tune_rounded,
+              background: AppTheme.skySoft,
+              foreground: AppTheme.skyDeep,
+              title: 'Pengaturan band',
+              subtitle: 'Alarm, pengingat, notifikasi, jangan ganggu',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => BandSettingsScreen(viewModel: viewModel),
+                ),
+              ),
+            ),
+            NavRow(
+              key: const Key('open_background_settings'),
+              icon: Icons.shield_rounded,
+              background: AppTheme.mint,
+              foreground: AppTheme.mintDeep,
+              title: 'Latar belakang & izin',
+              subtitle: 'Jaga koneksi saat aplikasi ditutup',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => BackgroundScreen(viewModel: viewModel),
+                ),
+              ),
+            ),
+            NavRow(
+              key: const Key('open_dev_tools'),
+              icon: Icons.terminal_rounded,
+              background: AppTheme.lavender,
+              foreground: AppTheme.lavenderDeep,
+              title: 'Log & eksperimen',
+              subtitle: 'Riwayat koneksi dan paket Bluetooth, untuk pengembang',
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => LogScreen(viewModel: viewModel),
+                ),
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 16),
         SoftCard(

@@ -1,5 +1,17 @@
 import 'dart:typed_data';
 
+/// Hasil mengirim pengaturan ke jam.
+enum BandSendResult {
+  /// Jam belum tersambung; pengaturan hanya tersimpan di HP.
+  notConnected,
+
+  /// Jam menjawab dan menerima pengaturan.
+  acknowledged,
+
+  /// Jam tidak menjawab (fitur mungkin tidak didukung jam) atau menolak.
+  noReply,
+}
+
 enum S11ConnectionStatus {
   disconnected('Terputus'),
   scanning('Memindai "S11"...'),

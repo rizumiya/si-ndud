@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smartwatch_app/data/protocol/s11_ble_protocol.dart';
+import 'package:smartwatch_app/data/services/band_controller.dart';
+import 'package:smartwatch_app/data/services/native_bridge.dart';
+import 'package:smartwatch_app/data/services/notification_forwarder.dart';
+import 'package:smartwatch_app/domain/models/band_settings.dart';
 import 'package:smartwatch_app/data/services/s11_ble_service.dart';
 import 'package:smartwatch_app/domain/models/s11_models.dart';
 import 'package:smartwatch_app/main.dart';
@@ -13,9 +17,12 @@ import 'package:smartwatch_app/ui/core/app_controller.dart';
 import 'package:smartwatch_app/ui/features/dashboard/view_models/s11_dashboard_view_model.dart';
 
 class FakeS11BleAdapter implements S11BleAdapter {
-  FakeS11BleAdapter({this.simulatedBatteryLevel = 87});
+  FakeS11BleAdapter({this.simulatedBatteryLevel = 87, this.autoAck = false});
 
   final int simulatedBatteryLevel;
+
+  /// Bila true, setiap frame DF yang ditulis dijawab ACK sukses seperti jam sungguhan.
+  final bool autoAck;
   final List<Uint8List> writtenPackets = <Uint8List>[];
   String? lastSavedDeviceIdReceived;
   int scanCalls = 0;
@@ -66,6 +73,14 @@ class FakeS11BleAdapter implements S11BleAdapter {
   @override
   Future<bool> writeCommand(Uint8List packet) async {
     writtenPackets.add(packet);
+    if (autoAck && packet.length > 6 && packet[0] == 0xDF) {
+      final Uint8List ack = S11BleProtocol.buildAckPacket(
+        cmd: packet[4],
+        key: packet[6],
+        param: packet.length,
+      );
+      scheduleMicrotask(() => _onNotificationReceived?.call(ack));
+    }
     return true;
   }
 
@@ -76,6 +91,183 @@ class FakeS11BleAdapter implements S11BleAdapter {
 }
 
 void main() {
+  group('Pengaturan band & notifikasi (protokol, model, penerus)', () {
+    List<int> payloadOf(Uint8List frame) => frame.sublist(8);
+
+    test('builder pengaturan band memakai format HryFine', () {
+      expect(
+        payloadOf(S11BleProtocol.buildDrinkWaterPacket(
+          enabled: true, intervalMinutes: 60, startHour: 8, endHour: 22, repeatMask: 127, skipLunch: true,
+        )),
+        equals(<int>[1, 1, 4, 8, 22, 127]),
+      );
+      final Uint8List drink = S11BleProtocol.buildDrinkWaterPacket(
+        enabled: false, intervalMinutes: 45, startHour: 9, endHour: 18, repeatMask: 31, skipLunch: false,
+      );
+      expect((drink[3], drink[5]), equals((2, 33)));
+      expect(payloadOf(drink), equals(<int>[0, 0, 3, 9, 18, 31]));
+
+      final Uint8List sed = S11BleProtocol.buildSedentaryPacket(
+        enabled: true, stepThreshold: 15, intervalMinutes: 45, startHour: 9, endHour: 18, repeatMask: 127, skipLunch: true,
+      );
+      expect((sed[3], sed[5]), equals((2, 5)));
+      expect(payloadOf(sed), equals(<int>[1, 1, 0, 15, 1, 9, 18, 127]));
+
+      final Uint8List dnd = S11BleProtocol.buildRangeSwitchPacket(
+        key: S11BleProtocol.keyDnd, enabled: true, startMinutes: 22 * 60, endMinutes: 7 * 60,
+      );
+      expect((dnd[3], dnd[5]), equals((2, 20)));
+      expect(payloadOf(dnd), equals(<int>[1, 5, 0x28, 1, 0xA4]));
+
+      expect(
+        payloadOf(S11BleProtocol.buildHeartAutoPacket(
+          enabled: true, intervalMinutes: 60, startMinutes: 8 * 60, endMinutes: 22 * 60,
+        )),
+        equals(<int>[1, 0, 0, 60, 1, 0xE0, 5, 0x28]),
+      );
+      expect(payloadOf(S11BleProtocol.buildHourFormatPacket(is24Hour: true)), equals(<int>[0]));
+      expect(payloadOf(S11BleProtocol.buildHourFormatPacket(is24Hour: false)), equals(<int>[1]));
+      expect(payloadOf(S11BleProtocol.buildWearingWayPacket(leftHand: true)), equals(<int>[1]));
+      expect(payloadOf(S11BleProtocol.buildWearingWayPacket(leftHand: false)), equals(<int>[2]));
+      final Uint8List save = S11BleProtocol.buildPowerSavePacket(enabled: true);
+      expect((save[3], save[5]), equals((26, 9))); // settingPowerSave HryFine
+      expect(payloadOf(save), equals(<int>[1]));
+      expect(S11BleProtocol.buildRestoreFactoryPacket()[3], equals(13));
+      expect(S11BleProtocol.buildUnbindPacket()[3], equals(4));
+    });
+
+    test('nama pengguna dan layar sepanjang hari memakai key HryFine', () {
+      final Uint8List name = S11BleProtocol.buildUserNamePacket('  Ryan  ');
+      expect((name[3], name[5]), equals((2, 36)));
+      expect(payloadOf(name), equals(<int>[4, ...utf8.encode('Ryan')]));
+      // Nama panjang dipotong aman di 16 byte UTF-8.
+      final Uint8List long = S11BleProtocol.buildUserNamePacket('Muhammad Abdurrahman Wahid');
+      expect(payloadOf(long)[0], lessThanOrEqualTo(S11BleProtocol.maxUserNameBytes));
+      expect(payloadOf(long).length, equals(1 + payloadOf(long)[0]));
+
+      final Uint8List allDay = S11BleProtocol.buildAllDayLightUpPacket(enabled: true);
+      expect((allDay[3], allDay[5]), equals((2, 58)));
+      expect(payloadOf(allDay), equals(<int>[1]));
+      expect(payloadOf(S11BleProtocol.buildAllDayLightUpPacket(enabled: false)), equals(<int>[0]));
+    });
+
+    test('alarm dikemas 5 byte per alarm; daftar kosong menghapus semua', () {
+      final Uint8List one = S11BleProtocol.buildAlarmListPacket(
+        <({DateTime when, int slot, int repeatMask})>[
+          (when: DateTime(2026, 11, 28, 7, 30), slot: 2, repeatMask: 31),
+        ],
+      );
+      expect((one[3], one[5]), equals((2, 2)));
+      expect(payloadOf(one), equals(<int>[0x6A, 0xF8, 0x77, 0x90, 0x1F]));
+      expect(S11BleProtocol.buildAlarmListPacket(<({DateTime when, int slot, int repeatMask})>[]).length, equals(8));
+    });
+
+    test('pesan diteruskan: emoji dibuang, spasi dirapikan, dibatasi 196 byte UTF-8', () {
+      final Uint8List msg = S11BleProtocol.buildForwardedMessagePacket(
+        appType: 21, title: 'Budi 😀', content: 'Halo\ndunia',
+      );
+      expect((msg[3], msg[5]), equals((2, 18)));
+      final List<int> payload = payloadOf(msg);
+      expect(payload.sublist(0, 3), equals(<int>[21, 0, 0]));
+      expect(utf8.decode(payload.sublist(3)), equals('Budi:Halo dunia'));
+
+      final Uint8List long = S11BleProtocol.buildForwardedMessagePacket(
+        appType: 8, title: 'A', content: 'é' * 300,
+      );
+      expect(payloadOf(long).length, lessThanOrEqualTo(3 + S11BleProtocol.maxMessageUtf8Bytes));
+      expect(() => utf8.decode(payloadOf(long).sublist(3)), returnsNormally);
+    });
+
+    test('sakelar notifikasi mengikuti pilihan pengguna', () {
+      final Uint8List oldOff = S11BleProtocol.buildEnableNotifySwitchesPacket(
+        call: false, sms: true, whatsapp: false, telegram: true,
+      );
+      expect(payloadOf(oldOff), equals(<int>[0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
+      final Uint8List fresh = S11BleProtocol.buildEnableNewNotifySwitchesPacket(
+        call: false, sms: true, whatsapp: true, telegram: false,
+      );
+      final List<int> p = payloadOf(fresh);
+      expect(p.length, equals(20));
+      expect(p[0], equals(0x31)); // call mati (show=1), sms hidup
+      expect(p[5], equals(0x03)); // WhatsApp hidup
+      expect(p[8], equals(0x10)); // Telegram mati (show=1)
+    });
+
+    test('BandSettings tersimpan dan terbaca kembali tanpa kehilangan data', () {
+      final BandSettings original = BandSettings(
+        notify: const NotifyToggles(telegram: false),
+        is24Hour: false,
+        leftHand: true,
+        drink: const ReminderSettings(enabled: true, intervalMinutes: 90, repeatMask: 31),
+        dnd: const RangeSetting(enabled: true, startMinutes: 1300, endMinutes: 400),
+        heartAuto: const HeartAutoSetting(enabled: true, intervalMinutes: 30),
+        alarms: const <AlarmEntry>[
+          AlarmEntry(id: 3, hour: 6, minute: 45, repeatMask: 127, enabled: false),
+        ],
+      );
+      final BandSettings back = BandSettings.fromJson(jsonDecode(jsonEncode(original.toJson())));
+      expect(back.notify.telegram, isFalse);
+      expect(back.is24Hour, isFalse);
+      expect(back.leftHand, isTrue);
+      expect(back.powerSave, isNull); // belum pernah diatur -> tidak dikirim
+      expect(back.drink?.intervalMinutes, equals(90));
+      expect(back.drink?.repeatMask, equals(31));
+      expect(back.dnd?.endMinutes, equals(400));
+      expect(back.heartAuto?.intervalMinutes, equals(30));
+      expect(back.alarms.single.id, equals(3));
+      expect(back.alarms.single.enabled, isFalse);
+    });
+
+    test('waktu alarm berikutnya: sekali dan berulang', () {
+      final DateTime now = DateTime(2026, 11, 28, 8, 0); // Sabtu
+      DateTime next(AlarmEntry a) => BandController.nextAlarmTime(now, a);
+      expect(next(const AlarmEntry(id: 0, hour: 9, minute: 0)), equals(DateTime(2026, 11, 28, 9, 0)));
+      expect(next(const AlarmEntry(id: 0, hour: 7, minute: 30)), equals(DateTime(2026, 11, 29, 7, 30)));
+      // Hanya Senin (bit 0): Senin 30 November.
+      expect(
+        next(const AlarmEntry(id: 0, hour: 7, minute: 30, repeatMask: 1)),
+        equals(DateTime(2026, 11, 30, 7, 30)),
+      );
+    });
+
+    test('penerus notifikasi: hanya Telegram/WhatsApp/SMS, hormati sakelar, buang duplikat', () async {
+      final StreamController<AppNotification> source = StreamController<AppNotification>();
+      NotifyToggles toggles = const NotifyToggles(whatsapp: false);
+      DateTime now = DateTime(2026, 11, 28, 8);
+      final List<String> sent = <String>[];
+      final NotificationForwarder forwarder = NotificationForwarder(
+        source: source.stream,
+        toggles: () => toggles,
+        send: (ForwardedApp app, String title, String content) async {
+          sent.add('${app.label}|$title|$content');
+          return true;
+        },
+        clock: () => now,
+      );
+      Future<void> push(String pkg, String title, String text, {String? category}) async {
+        source.add(AppNotification(package: pkg, title: title, text: text, category: category));
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      await push('org.telegram.messenger', 'Andi', 'Halo');
+      await push('com.whatsapp', 'Budi', 'Pagi'); // sakelar WhatsApp mati
+      await push('com.instagram.android', 'x', 'y'); // bukan aplikasi yang didukung
+      await push('com.google.android.apps.messaging', 'Bank', 'OTP 123');
+      await push('org.telegram.messenger', 'Andi', 'Halo'); // duplikat dalam 4 detik
+      await push('org.telegram.messenger', 'Andi', 'Telepon', category: 'call'); // panggilan diabaikan
+      expect(sent, equals(<String>['Telegram|Andi|Halo', 'SMS|Bank|OTP 123']));
+
+      now = now.add(const Duration(seconds: 10)); // di luar jendela duplikat
+      toggles = const NotifyToggles();
+      await push('org.telegram.messenger', 'Andi', 'Halo');
+      await push('com.whatsapp', 'Budi', 'Pagi');
+      expect(sent.length, equals(4));
+      expect(forwarder.forwardedCount, equals(4));
+      forwarder.dispose();
+      await source.close();
+    });
+  });
+
   group('S11BleProtocol Specification Tests', () {
     test('addSumCheck menyisipkan checksum di indeks 3 seperti HryFine', () {
       final Uint8List raw = S11BleProtocol.buildGetDeviceFeaturesPacket();
@@ -289,10 +481,12 @@ void main() {
 
     Future<(FakeS11BleAdapter, S11BleService)> boot(
       WidgetTester tester,
-      Map<String, Object> prefs,
-    ) async {
+      Map<String, Object> prefs, {
+      bool autoAck = true,
+    }) async {
       SharedPreferences.setMockInitialValues(prefs);
-      final FakeS11BleAdapter adapter = FakeS11BleAdapter(simulatedBatteryLevel: 92);
+      final FakeS11BleAdapter adapter =
+          FakeS11BleAdapter(simulatedBatteryLevel: 92, autoAck: autoAck);
       final S11BleService service = S11BleService(
         adapter: adapter,
         clock: () => DateTime(2026, 11, 27, 22, 30, 0),
@@ -301,7 +495,10 @@ void main() {
       await tester.pumpWidget(
         S11CompanionApp(
           key: UniqueKey(),
-          viewModel: S11DashboardViewModel(bleService: service),
+          viewModel: S11DashboardViewModel(
+            bleService: service,
+            autoReconnectInterval: Duration.zero,
+          ),
           appController: AppController(),
           splashDuration: Duration.zero,
         ),
@@ -335,6 +532,218 @@ void main() {
     List<(int, int)> cmdKeys(FakeS11BleAdapter a) =>
         a.writtenPackets.map((Uint8List p) => (p[4], p[6])).toList();
 
+    testWidgets('pengaturan band: kirim ke jam dan tersimpan; sakelar notifikasi', (WidgetTester tester) async {
+      final (FakeS11BleAdapter adapter, _) = await boot(tester, <String, Object>{
+        ...registered,
+        's11_saved_remote_id': savedMac,
+      });
+      await tester.pump(const Duration(seconds: 12));
+      await tester.pumpAndSettle();
+      int sentSoFar = adapter.writtenPackets.length;
+
+      await openTab(tester, 'nav_profile');
+      final Finder open = find.byKey(const Key('open_band_settings'));
+      await reveal(tester, open);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(find.text('Pengaturan band'), findsWidgets);
+
+      // Format 24 jam dimatikan -> (2, 26) dengan payload [1] (12 jam).
+      final Finder h24 = find.byKey(const Key('band_24h'));
+      await reveal(tester, h24);
+      await tester.tap(h24);
+      await tester.pumpAndSettle();
+      expect(adapter.writtenPackets.length, equals(sentSoFar + 1));
+      expect((adapter.writtenPackets.last[4], adapter.writtenPackets.last[6]), equals((2, 26)));
+      expect(adapter.writtenPackets.last[9], equals(1));
+
+      // Pengingat air minum: aktifkan -> (2, 33) [skipLunch, on, 4, 8, 22, 127].
+      sentSoFar = adapter.writtenPackets.length;
+      final Finder drink = find.byKey(const Key('band_drink'));
+      await reveal(tester, drink);
+      await tester.tap(drink);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('drink_enabled')));
+      await tester.pumpAndSettle();
+      expect(adapter.writtenPackets.length, equals(sentSoFar + 1));
+      expect((adapter.writtenPackets.last[4], adapter.writtenPackets.last[6]), equals((2, 33)));
+      expect(adapter.writtenPackets.last.sublist(9, 15), equals(<int>[1, 1, 4, 8, 22, 127]));
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      // Pengingat pesan: Telegram dimatikan -> kirim ulang sakelar lama (key 7) dan baru (key 34).
+      sentSoFar = adapter.writtenPackets.length;
+      final Finder notify = find.byKey(const Key('band_notify'));
+      await reveal(tester, notify);
+      await tester.tap(notify);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('notification_access_status')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('notify_telegram')));
+      await tester.pumpAndSettle();
+      expect(adapter.writtenPackets.length, equals(sentSoFar + 2));
+      expect(adapter.writtenPackets[sentSoFar][6], equals(7));
+      expect(adapter.writtenPackets[sentSoFar + 1][6], equals(34));
+      expect(adapter.writtenPackets[sentSoFar + 1][17], equals(0x10)); // Telegram mati
+
+      // Pengaturan tersimpan lokal.
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final String saved = prefs.getString('app_band_settings') ?? '';
+      expect(saved, contains('"is24Hour":false'));
+      expect(saved, contains('"telegram":false'));
+    });
+
+    testWidgets('angkat tangan: kirim rentang (key 9) lalu sepanjang hari (key 58), pesan umum', (WidgetTester tester) async {
+      final (FakeS11BleAdapter adapter, _) = await boot(tester, <String, Object>{
+        ...registered,
+        's11_saved_remote_id': savedMac,
+      });
+      await tester.pump(const Duration(seconds: 12));
+      await tester.pumpAndSettle();
+      final int before = adapter.writtenPackets.length;
+
+      // Angkat tangan ditahan: tidak ada di Pengaturan band, hanya di Log & eksperimen.
+      await openTab(tester, 'nav_profile');
+      final Finder open = find.byKey(const Key('open_band_settings'));
+      await reveal(tester, open);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('band_hand_raise')), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      final Finder devTools = find.byKey(const Key('open_dev_tools'));
+      await reveal(tester, devTools);
+      await tester.tap(devTools);
+      await tester.pumpAndSettle();
+      final Finder hand = find.byKey(const Key('dev_hand_raise'));
+      await reveal(tester, hand);
+      await tester.tap(hand);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('hand_raise_enabled')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(adapter.writtenPackets.length, equals(before + 2));
+      final Uint8List range = adapter.writtenPackets[before];
+      final Uint8List allDay = adapter.writtenPackets[before + 1];
+      expect((range[4], range[6]), equals((2, 9)));
+      expect(range.sublist(9, 14), equals(<int>[1, 1, 0x68, 5, 0x28])); // aktif, 06:00 - 22:00
+      expect((allDay[4], allDay[6]), equals((2, 58)));
+      expect(allDay[9], equals(1)); // bawaan: sepanjang hari
+
+      // Umpan balik memakai bahasa sehari-hari.
+      expect(find.text('Pengaturan disimpan.'), findsOneWidget);
+
+      // Matikan "sepanjang hari" -> key 58 bernilai 0.
+      await tester.tap(find.byKey(const Key('hand_raise_allday')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(adapter.writtenPackets.last[6], equals(58));
+      expect(adapter.writtenPackets.last[9], equals(0));
+    });
+
+    testWidgets('jam tidak menjawab: pesan jujur di pengaturan dan peringatan koneksi', (WidgetTester tester) async {
+      final (FakeS11BleAdapter adapter, S11BleService service) = await boot(
+        tester,
+        <String, Object>{...registered, 's11_saved_remote_id': savedMac},
+        autoAck: false,
+      );
+      await tester.pump(const Duration(seconds: 12));
+      await tester.pumpAndSettle();
+      expect(adapter.scanCalls, equals(1));
+      // Tanpa ACK sama sekali, peringatan koneksi memang pantas muncul.
+      expect(service.statusMessage, contains('Jam belum merespons'));
+
+      await openTab(tester, 'nav_profile');
+      final Finder open = find.byKey(const Key('open_band_settings'));
+      await reveal(tester, open);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      final Finder h24 = find.byKey(const Key('band_24h'));
+      await reveal(tester, h24);
+      await tester.tap(h24);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2)); // lewat batas tunggu jawaban jam
+      await tester.pump();
+      expect(
+        find.text('Pengaturan disimpan di HP, tetapi jam tidak menjawab. Fitur ini mungkin tidak didukung jam.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('notifikasi nyata Telegram/WhatsApp diteruskan ke jam sesuai sakelar', (WidgetTester tester) async {
+      final (FakeS11BleAdapter adapter, S11BleService service) = await boot(tester, <String, Object>{
+        ...registered,
+        's11_saved_remote_id': savedMac,
+      });
+      await tester.pump(const Duration(seconds: 12));
+      await tester.pumpAndSettle();
+      final int baseline = adapter.writtenPackets.length;
+
+      Future<void> deliver(Map<String, Object?> event) async {
+        await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+          's11/notifications',
+          const StandardMethodCodec().encodeMethodCall(MethodCall('onNotification', event)),
+          (ByteData? _) {},
+        );
+        await tester.pump();
+      }
+
+      await deliver(<String, Object?>{
+        'package': 'org.telegram.messenger',
+        'title': 'Andi 😀',
+        'text': 'Halo, apa kabar?',
+        'category': 'msg',
+      });
+      expect(adapter.writtenPackets.length, equals(baseline + 1));
+      final Uint8List tg = adapter.writtenPackets.last;
+      expect((tg[4], tg[6]), equals((2, 18)));
+      expect(tg[9], equals(21)); // Telegram
+      expect(utf8.decode(tg.sublist(12)), equals('Andi:Halo, apa kabar?'));
+
+      await deliver(<String, Object?>{
+        'package': 'com.whatsapp',
+        'title': 'Budi',
+        'text': 'Pagi',
+        'category': 'msg',
+      });
+      expect(adapter.writtenPackets.length, equals(baseline + 2));
+      expect(adapter.writtenPackets.last[9], equals(8)); // WhatsApp
+
+      // Sakelar WhatsApp dimatikan dari UI -> tidak diteruskan lagi.
+      await openTab(tester, 'nav_profile');
+      final Finder open = find.byKey(const Key('open_band_settings'));
+      await reveal(tester, open);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      final Finder notify = find.byKey(const Key('band_notify'));
+      await reveal(tester, notify);
+      await tester.tap(notify);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('notify_whatsapp')));
+      await tester.pumpAndSettle();
+      expect(service.notifyToggles.whatsapp, isFalse);
+
+      final int afterToggle = adapter.writtenPackets.length;
+      await deliver(<String, Object?>{
+        'package': 'com.whatsapp',
+        'title': 'Citra',
+        'text': 'Sudah sampai?',
+        'category': 'msg',
+      });
+      expect(adapter.writtenPackets.length, equals(afterToggle));
+
+      // Telegram masih aktif -> tetap diteruskan.
+      await deliver(<String, Object?>{
+        'package': 'org.telegram.messenger',
+        'title': 'Dewi',
+        'text': 'Rapat jam 3',
+        'category': 'msg',
+      });
+      expect(adapter.writtenPackets.length, equals(afterToggle + 1));
+      expect(adapter.writtenPackets.last[9], equals(21));
+    });
+
     testWidgets('tata letak muat di layar ponsel kecil (360x740) tanpa overflow', (WidgetTester tester) async {
       tester.view.physicalSize = const Size(360 * 3, 740 * 3);
       tester.view.devicePixelRatio = 3;
@@ -363,9 +772,42 @@ void main() {
       await tester.pumpAndSettle();
       expect(adapter.scanCalls, equals(1));
       expectNoLayoutError(tester, 'beranda');
-      for (final String tab in <String>['nav_control', 'nav_log', 'nav_profile', 'nav_home']) {
+      for (final String tab in <String>['nav_control', 'nav_profile', 'nav_home']) {
         await openTab(tester, tab);
         expectNoLayoutError(tester, tab);
+      }
+
+      // Halaman pengaturan band dan sub-halamannya.
+      await openTab(tester, 'nav_profile');
+      final Finder bg = find.byKey(const Key('open_background_settings'));
+      await reveal(tester, bg);
+      await tester.tap(bg);
+      await tester.pumpAndSettle();
+      expectNoLayoutError(tester, 'latar belakang');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      final Finder band = find.byKey(const Key('open_band_settings'));
+      await reveal(tester, band);
+      await tester.tap(band);
+      await tester.pumpAndSettle();
+      expectNoLayoutError(tester, 'pengaturan band');
+      for (final String row in <String>[
+        'band_notify',
+        'band_alarm',
+        'band_drink',
+        'band_sedentary',
+        'band_sleep',
+        'band_heart_auto',
+        'band_dnd',
+      ]) {
+        final Finder tile = find.byKey(Key(row));
+        await reveal(tester, tile);
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expectNoLayoutError(tester, row);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
       }
     });
 
@@ -409,7 +851,7 @@ void main() {
     });
 
     testWidgets('sambung otomatis, handshake memakai profil, baterai real-time', (WidgetTester tester) async {
-      final (FakeS11BleAdapter adapter, _) = await boot(tester, <String, Object>{
+      final (FakeS11BleAdapter adapter, S11BleService autoService) = await boot(tester, <String, Object>{
         ...registered,
         's11_saved_remote_id': savedMac,
       });
@@ -421,11 +863,13 @@ void main() {
       expect(adapter.lastSavedDeviceIdReceived, equals(savedMac));
       expect(adapter.lastForceScanReceived, isFalse);
       expect(find.text('Terhubung'), findsWidgets);
+      // Jam hanya meng-ACK verifikasi (seperti S11): tidak ada peringatan palsu.
+      expect(autoService.statusMessage, isNot(contains('Jam belum merespons')));
 
       // Urutan handshake: verifikasi, waktu, profil, sakelar notifikasi (lama+baru), fitur, kesehatan.
       expect(
         cmdKeys(adapter),
-        equals(<(int, int)>[(0xF0, 0), (2, 1), (2, 4), (2, 7), (2, 34), (25, 0), (5, 6)]),
+        equals(<(int, int)>[(0xF0, 0), (2, 1), (2, 4), (2, 36), (2, 7), (2, 34), (25, 0), (5, 6), (5, 1)]),
       );
 
       // Profil jam = data pendaftaran (laki-laki, 25 th, 172 cm, 68 kg).
@@ -476,25 +920,40 @@ void main() {
       await reveal(tester, find.byKey(const Key('last_sync_time_text')));
       expect(find.textContaining('2026-11-27 22:30:00'), findsOneWidget);
 
-      // Log menampilkan paket Telegram bertipe 21.
-      await openTab(tester, 'nav_log');
-      expect(find.textContaining('Push Telegram (cmd=2, key=18, tipe=21)'), findsWidgets);
-
-      // Ubah profil -> langsung dikirim ulang ke jam (berat 68 -> 70 kg).
+      // Log (di Profil, bukan menu utama) menampilkan paket Telegram bertipe 21 dan riwayat koneksi.
       await openTab(tester, 'nav_profile');
+      final Finder devTools = find.byKey(const Key('open_dev_tools'));
+      await reveal(tester, devTools);
+      await tester.tap(devTools);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('connection_history_line')), findsWidgets);
+      expect(find.textContaining('Aplikasi dimulai'), findsOneWidget);
+      expect(find.textContaining('Tersambung ke'), findsWidgets);
+      await reveal(tester, find.textContaining('Push Telegram (cmd=2, key=18, tipe=21)'));
+      expect(find.textContaining('Push Telegram (cmd=2, key=18, tipe=21)'), findsWidgets);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+
+      // Ubah nama dan berat -> profil dan nama dikirim ulang ke jam.
       expect(find.byKey(const Key('profile_name_text')), findsOneWidget);
       await tester.tap(find.byKey(const Key('edit_profile_button')));
       await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('register_name_field')), 'Ryan Pratama');
       await tester.enterText(find.byKey(const Key('register_weight_field')), '70');
       final Finder save = find.byKey(const Key('register_submit_button'));
       await tester.ensureVisible(save);
       await tester.tap(save);
       await tester.pumpAndSettle();
-      final Uint8List updated = adapter.writtenPackets.last;
-      expect((updated[4], updated[6]), equals((2, 4)));
-      expect(updated.sublist(9, 13), equals(<int>[0x99, 86, 8, 0xC0])); // (70 & 7) << 5 = 0xC0
+      final Uint8List nameFrame = adapter.writtenPackets.last;
+      final Uint8List profileFrame = adapter.writtenPackets[adapter.writtenPackets.length - 2];
+      expect((profileFrame[4], profileFrame[6]), equals((2, 4)));
+      expect(profileFrame.sublist(9, 13), equals(<int>[0x99, 86, 8, 0xC0])); // (70 & 7) << 5 = 0xC0
+      expect((nameFrame[4], nameFrame[6]), equals((2, 36)));
+      expect(nameFrame[9], equals('Ryan Pratama'.length));
+      expect(utf8.decode(nameFrame.sublist(10)), equals('Ryan Pratama'));
 
       // Putuskan koneksi dari profil.
+      await reveal(tester, find.byKey(const Key('disconnect_button')));
       await tester.tap(find.byKey(const Key('disconnect_button')));
       await tester.pumpAndSettle();
       expect(find.text('Terputus'), findsWidgets);

@@ -4,7 +4,6 @@ import '../../../core/app_controller.dart';
 import '../view_models/s11_dashboard_view_model.dart';
 import 'control_tab.dart';
 import 'home_tab.dart';
-import 'log_tab.dart';
 import 'profile_tab.dart';
 
 /// Kerangka dashboard: navigasi bawah (Beranda, Kontrol, Log, Profil).
@@ -68,7 +67,6 @@ class _DashboardShellState extends State<DashboardShell>
             profile: widget.appController.profile,
           ),
           ControlTab(viewModel: widget.viewModel),
-          LogTab(viewModel: widget.viewModel),
           ProfileTab(
             viewModel: widget.viewModel,
             appController: widget.appController,
@@ -95,12 +93,6 @@ class _DashboardShellState extends State<DashboardShell>
                 icon: Icon(Icons.tune_outlined),
                 selectedIcon: Icon(Icons.tune_rounded),
                 label: 'Kontrol',
-              ),
-              NavigationDestination(
-                key: Key('nav_log'),
-                icon: Icon(Icons.terminal_outlined),
-                selectedIcon: Icon(Icons.terminal_rounded),
-                label: 'Log',
               ),
               NavigationDestination(
                 key: Key('nav_profile'),

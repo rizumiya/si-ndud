@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'ui/core/app_controller.dart';
@@ -8,9 +10,21 @@ import 'ui/features/onboarding/views/onboarding_screen.dart';
 import 'ui/features/onboarding/views/register_screen.dart';
 import 'ui/features/onboarding/views/splash_screen.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const S11CompanionApp());
+
+  // Engine ini hidup di latar belakang (lihat S11Engine.kt). Karena itu koneksi jam
+  // dimulai di sini, tidak menunggu UI, sehingga tetap tersambung walau Activity ditutup
+  // dan langsung aktif lagi setelah proses dimulai ulang oleh layanan.
+  final AppController app = AppController();
+  await app.load();
+  S11DashboardViewModel? viewModel;
+  final profile = app.profile;
+  if (profile != null) {
+    viewModel = S11DashboardViewModel();
+    unawaited(viewModel.start(profile));
+  }
+  runApp(S11CompanionApp(appController: app, viewModel: viewModel));
 }
 
 /// Akar aplikasi: splash -> onboarding -> pendaftaran data diri -> dashboard.

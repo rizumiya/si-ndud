@@ -159,8 +159,26 @@ class S11BleProtocol {
   /// - indeks `8`: WhatsApp (`1`)
   ///
   /// Menghasilkan frame: `DF 00 10 02 01 07 00 0B 01 01 00 00 01 00 00 00 01 00 00`.
-  static Uint8List buildEnableNotifySwitchesPacket() {
-    const List<int> payload = <int>[1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0];
+  static Uint8List buildEnableNotifySwitchesPacket({
+    bool call = true,
+    bool sms = true,
+    bool whatsapp = true,
+    bool telegram = true,
+  }) {
+    // Indeks 4 (slot Facebook di jam lama) mengikuti sakelar Telegram.
+    final List<int> payload = <int>[
+      call ? 1 : 0,
+      sms ? 1 : 0,
+      0,
+      0,
+      telegram ? 1 : 0,
+      0,
+      0,
+      0,
+      whatsapp ? 1 : 0,
+      0,
+      0,
+    ];
     return getSendByte(
       cmd: cmdSettingsAndNotification,
       key: keyNotifySwitch,
@@ -176,14 +194,20 @@ class S11BleProtocol {
   /// Setiap byte memuat dua aplikasi: nibble bawah `show + (on << 1)` dan nibble atas
   /// `(show << 4) + (on << 5)`. Mengaktifkan: panggilan & SMS (byte 0), WhatsApp (byte 5),
   /// dan **Telegram** (byte 8, nibble atas).
-  static Uint8List buildEnableNewNotifySwitchesPacket() {
-    const List<int> payload = <int>[
-      0x33, // Tel (bawah) + SMS (atas)
+  static Uint8List buildEnableNewNotifySwitchesPacket({
+    bool call = true,
+    bool sms = true,
+    bool whatsapp = true,
+    bool telegram = true,
+  }) {
+    // Setiap aplikasi: show + (on << 1) (nibble bawah) atau (show << 4) + (on << 5) (atas).
+    final List<int> payload = <int>[
+      (call ? 0x03 : 0x01) | (sms ? 0x30 : 0x10), // Tel (bawah) + SMS (atas)
       0, 0, 0,
-      0, // Facebook + Twitter: nonaktif
-      0x03, // WhatsApp (bawah) aktif, Snapchat nonaktif
+      0, // Facebook + Twitter: tidak dipakai
+      whatsapp ? 0x03 : 0x01, // WhatsApp (bawah), Snapchat tidak dipakai
       0, 0,
-      0x30, // KakaoTalk nonaktif (bawah), Telegram aktif (atas)
+      telegram ? 0x30 : 0x10, // KakaoTalk (bawah) tak dipakai, Telegram (atas)
       0, 0, 0,
       0,
       0, // MAX
@@ -212,6 +236,210 @@ class S11BleProtocol {
   /// Minta jam mengirim seluruh riwayat (`SportIssuedUtil.syncAllHistory`).
   static Uint8List buildSyncAllHistoryPacket() =>
       getSendByte(cmd: cmdSportInfo, key: keySyncAllHistory);
+
+  // ---- Pengaturan band (SettingIssuedUtils HryFine) ----
+  static const int keySetAlarm = 2;
+  static const int keySedentary = 5;
+  static const int keyWearingWay = 6;
+  static const int keyPowerSave = 8;
+  static const int cmdGetFunction = 26;
+  static const int keyPowerSaveSwitch = 9;
+  static const int keyHandRaise = 9;
+  static const int keySleepMonitor = 15;
+  static const int keyDnd = 20;
+  static const int keyHeartAuto = 22;
+  static const int keyHourFormat = 26;
+  static const int keyDrinkWater = 33;
+  static const int keyUserName = 36;
+  static const int keyAllDayLightUp = 58;
+  static const int maxUserNameBytes = 16;
+  static const int cmdRestoreFactory = 13;
+  static const int cmdUnbindDevice = 4;
+
+  static List<int> _minutes(int minutes) =>
+      <int>[(minutes >> 8) & 0xFF, minutes & 0xFF];
+
+  /// Alarm (`settingAlarmClock`): 5 byte per alarm; daftar kosong menghapus semua alarm.
+  /// [entries] berisi `(tanggalAlarm, slot, maskHari)`; tanggal menentukan hari alarm sekali.
+  static Uint8List buildAlarmListPacket(
+    List<({DateTime when, int slot, int repeatMask})> entries,
+  ) {
+    final List<int> payload = <int>[];
+    for (final ({DateTime when, int slot, int repeatMask}) e in entries) {
+      final DateTime t = e.when;
+      payload
+        ..add((((t.year - 2000) << 2) + ((t.month & 15) >> 2)) & 0xFF)
+        ..add((((t.month & 3) << 6) + (t.day << 1) + (t.hour >> 4)) & 0xFF)
+        ..add((((t.hour & 15) << 4) + (t.minute >> 2)) & 0xFF)
+        ..add((((t.minute & 3) << 6) + (e.slot << 3)) & 0xFF)
+        ..add(e.repeatMask & 0x7F);
+    }
+    return getSendByte(
+      cmd: cmdSettingsAndNotification,
+      key: keySetAlarm,
+      payload: payload,
+    );
+  }
+
+  /// Pengingat air minum (`settingDrinkWater`, `key = 33`).
+  static Uint8List buildDrinkWaterPacket({
+    required bool enabled,
+    required int intervalMinutes,
+    required int startHour,
+    required int endHour,
+    required int repeatMask,
+    required bool skipLunch,
+  }) =>
+      getSendByte(
+        cmd: cmdSettingsAndNotification,
+        key: keyDrinkWater,
+        payload: <int>[
+          skipLunch ? 1 : 0,
+          enabled ? 1 : 0,
+          (intervalMinutes ~/ 15) & 0xFF,
+          startHour & 0xFF,
+          endHour & 0xFF,
+          repeatMask & 0x7F,
+        ],
+      );
+
+  /// Pengingat duduk lama (`settingSedentaryRemind`, `key = 5`).
+  static Uint8List buildSedentaryPacket({
+    required bool enabled,
+    required int stepThreshold,
+    required int intervalMinutes,
+    required int startHour,
+    required int endHour,
+    required int repeatMask,
+    required bool skipLunch,
+  }) =>
+      getSendByte(
+        cmd: cmdSettingsAndNotification,
+        key: keySedentary,
+        payload: <int>[
+          skipLunch ? 1 : 0,
+          enabled ? 1 : 0,
+          (stepThreshold >> 8) & 0xFF,
+          stepThreshold & 0xFF,
+          ((intervalMinutes - 30) ~/ 15) & 0xFF,
+          startHour & 0xFF,
+          endHour & 0xFF,
+          repeatMask & 0x7F,
+        ],
+      );
+
+  /// Sakelar berentang: jangan ganggu (`20`), angkat tangan (`9`), pemantauan tidur (`15`).
+  static Uint8List buildRangeSwitchPacket({
+    required int key,
+    required bool enabled,
+    required int startMinutes,
+    required int endMinutes,
+  }) =>
+      getSendByte(
+        cmd: cmdSettingsAndNotification,
+        key: key,
+        payload: <int>[
+          enabled ? 1 : 0,
+          ..._minutes(startMinutes),
+          ..._minutes(endMinutes),
+        ],
+      );
+
+  /// Pengukuran detak jantung otomatis (`setHeartAuto`, `key = 22`).
+  static Uint8List buildHeartAutoPacket({
+    required bool enabled,
+    required int intervalMinutes,
+    required int startMinutes,
+    required int endMinutes,
+  }) =>
+      getSendByte(
+        cmd: cmdSettingsAndNotification,
+        key: keyHeartAuto,
+        payload: <int>[
+          enabled ? 1 : 0,
+          0, // heartSleep
+          ..._minutes(intervalMinutes),
+          ..._minutes(startMinutes),
+          ..._minutes(endMinutes),
+        ],
+      );
+
+  /// Format jam (`settingHourUnit`, `key = 26`): `0` = 24 jam, `1` = 12 jam.
+  static Uint8List buildHourFormatPacket({required bool is24Hour}) => getSendByte(
+        cmd: cmdSettingsAndNotification,
+        key: keyHourFormat,
+        payload: <int>[is24Hour ? 0 : 1],
+      );
+
+  /// Mode hemat daya yang dipakai menu HryFine (`settingPowerSave`, `cmd = 26, key = 9`).
+  /// (`cmd = 2, key = 8` adalah penghemat daya sisi jam dan tidak dijawab S11.)
+  static Uint8List buildPowerSavePacket({required bool enabled}) => getSendByte(
+        cmd: cmdGetFunction,
+        key: keyPowerSaveSwitch,
+        payload: <int>[enabled ? 1 : 0],
+      );
+
+  /// Tangan pemakaian (`setWearingWay`, `key = 6`): `1` = kiri, `2` = kanan.
+  static Uint8List buildWearingWayPacket({required bool leftHand}) => getSendByte(
+        cmd: cmdSettingsAndNotification,
+        key: keyWearingWay,
+        payload: <int>[leftHand ? 1 : 2],
+      );
+
+  /// Layar menyala sepanjang hari saat tangan diangkat (`sendAllDayLightup`, `key = 58`).
+  static Uint8List buildAllDayLightUpPacket({required bool enabled}) => getSendByte(
+        cmd: cmdSettingsAndNotification,
+        key: keyAllDayLightUp,
+        payload: <int>[enabled ? 1 : 0],
+      );
+
+  /// Nama pengguna yang tampil di jam (`settingUserName`, `key = 36`): `[panjang, UTF-8...]`.
+  static Uint8List buildUserNamePacket(String name) {
+    final Uint8List bytes = truncateUtf8Safely(name.trim(), maxUserNameBytes);
+    return getSendByte(
+      cmd: cmdSettingsAndNotification,
+      key: keyUserName,
+      payload: <int>[bytes.length, ...bytes],
+    );
+  }
+
+  /// Kembalikan pengaturan pabrik (`restoreFactory`, `cmd = 13`).
+  static Uint8List buildRestoreFactoryPacket() =>
+      getSendByte(cmd: cmdRestoreFactory, key: 0);
+
+  /// Lepaskan/unbind perangkat (`unbandleDevice`, `cmd = 4`).
+  static Uint8List buildUnbindPacket() => getSendByte(cmd: cmdUnbindDevice, key: 0);
+
+  /// Membersihkan teks untuk layar jam: buang emoji/karakter kontrol, rapikan spasi.
+  static String cleanDisplayText(String text) {
+    final StringBuffer out = StringBuffer();
+    for (final int rune in text.runes) {
+      if (rune > 0xFFFF) continue; // emoji & simbol di luar BMP
+      if (rune < 0x20 && rune != 0x0A) continue;
+      out.writeCharCode(rune == 0x0A ? 0x20 : rune);
+    }
+    return out.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  /// Pesan aplikasi yang diteruskan ke jam (`messagePush`, `cmd = 2, key = 18`):
+  /// payload `[tipe, 0, 0, "judul:isi" UTF-8 maksimal 196 byte]`.
+  static Uint8List buildForwardedMessagePacket({
+    required int appType,
+    required String title,
+    required String content,
+  }) {
+    final String cleanTitle = cleanDisplayText(title);
+    final String cleanContent = cleanDisplayText(content);
+    final String combined = cleanTitle.isEmpty
+        ? cleanContent
+        : (cleanContent.isEmpty ? cleanTitle : '$cleanTitle:$cleanContent');
+    final Uint8List body = truncateUtf8Safely(combined, maxMessageUtf8Bytes);
+    return getSendByte(
+      cmd: cmdSettingsAndNotification,
+      key: keyMessagePush,
+      payload: <int>[appType & 0xFF, 0, 0, ...body],
+    );
+  }
 
   /// Command ID autentikasi/handshake HryFine (`CommandID` di HryFine 3.8.26).
   static const int cmdFirmwareQuery = 0xF0; // -16: paket verifikasi acak
