@@ -55,7 +55,7 @@ class S11BleProtocol {
 
   /// Kode tipe aplikasi pada `payload[0]` untuk Push Notifikasi Pesan (`key = 18`).
   static const int appTypeSms = 1;
-  static const int appTypeTelegram = 4; // Slot ikon Facebook yang dipetakan ke Telegram
+  static const int appTypeTelegram = 21; // Tipe Telegram asli HryFine (MsgPushHelper.getNewType)
   static const int appTypeWhatsApp = 8;
 
   /// Status panggilan pada `payload[0]` untuk Push Panggilan Masuk (`key = 17`).
@@ -155,7 +155,7 @@ class S11BleProtocol {
   /// Payload 11 byte `[1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0]` mengaktifkan:
   /// - indeks `0`: Call (`1`)
   /// - indeks `1`: SMS (`1`)
-  /// - indeks `4`: Facebook / Telegram (`1`)
+  /// - indeks `4`: Facebook (`1`, tidak dipakai untuk Telegram lagi)
   /// - indeks `8`: WhatsApp (`1`)
   ///
   /// Menghasilkan frame: `DF 00 10 02 01 07 00 0B 01 01 00 00 01 00 00 00 01 00 00`.
@@ -167,6 +167,51 @@ class S11BleProtocol {
       payload: payload,
     );
   }
+
+  /// Key pengaturan sakelar notifikasi versi baru (`KEY_SETTING_NEW_REMIND`).
+  static const int keyNewRemind = 34;
+
+  /// Sakelar notifikasi versi baru (`SettingIssuedUtils.settingNewNotify`, `cmd = 2, key = 34`).
+  ///
+  /// Setiap byte memuat dua aplikasi: nibble bawah `show + (on << 1)` dan nibble atas
+  /// `(show << 4) + (on << 5)`. Mengaktifkan: panggilan & SMS (byte 0), WhatsApp (byte 5),
+  /// dan **Telegram** (byte 8, nibble atas).
+  static Uint8List buildEnableNewNotifySwitchesPacket() {
+    const List<int> payload = <int>[
+      0x33, // Tel (bawah) + SMS (atas)
+      0, 0, 0,
+      0, // Facebook + Twitter: nonaktif
+      0x03, // WhatsApp (bawah) aktif, Snapchat nonaktif
+      0, 0,
+      0x30, // KakaoTalk nonaktif (bawah), Telegram aktif (atas)
+      0, 0, 0,
+      0,
+      0, // MAX
+      0, 0, 0, 0, 0, 0,
+    ];
+    return getSendByte(
+      cmd: cmdSettingsAndNotification,
+      key: keyNewRemind,
+      payload: payload,
+    );
+  }
+
+  /// Command data olahraga/kesehatan (`CommandID.COMMAND_ID_SPORT_INFO`).
+  static const int cmdSportInfo = 5;
+  static const int keySyncAllHistory = 1;
+  static const int keyRealTimeStep = 6;
+
+  /// Aktif/nonaktifkan dorongan langkah real-time (`SportIssuedUtil.realTimeStep`).
+  static Uint8List buildRealTimeStepSwitchPacket({bool enabled = true}) =>
+      getSendByte(
+        cmd: cmdSportInfo,
+        key: keyRealTimeStep,
+        payload: <int>[enabled ? 1 : 0],
+      );
+
+  /// Minta jam mengirim seluruh riwayat (`SportIssuedUtil.syncAllHistory`).
+  static Uint8List buildSyncAllHistoryPacket() =>
+      getSendByte(cmd: cmdSportInfo, key: keySyncAllHistory);
 
   /// Command ID autentikasi/handshake HryFine (`CommandID` di HryFine 3.8.26).
   static const int cmdFirmwareQuery = 0xF0; // -16: paket verifikasi acak
@@ -332,7 +377,7 @@ class S11BleProtocol {
   /// Membentuk paket Push Notifikasi Pesan (`cmd = 2`, `key = 18` / `0x12`).
   ///
   /// Struktur Payload:
-  /// - `payload[0]`: Kode Tipe Aplikasi (`1` = SMS, `4` = Telegram/Facebook, `8` = WhatsApp)
+  /// - `payload[0]`: Kode Tipe Aplikasi (`1` = SMS, `8` = WhatsApp, `21` = Telegram)
   /// - `payload[1]`: `0x00` (Reserved)
   /// - `payload[2]`: `0x00` (Reserved)
   /// - `payload[3..]`: ASCII `"$title: $content"` (maksimal [maxChars] karakter, default 40)

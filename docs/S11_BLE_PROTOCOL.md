@@ -85,8 +85,8 @@ sukses jika `data[8] == 1`.
 * **Struktur Payload:**
 * `payload[0]`: **Kode Tipe Aplikasi/Ikon**
 * `1` = SMS
-* `4` = Facebook *(Dipetakan ulang di aplikasi ini untuk **Telegram** / `org.telegram.messenger`)*
 * `8` = WhatsApp (`com.whatsapp`)
+* `21` = **Telegram** (`org.telegram.messenger`) — tipe asli HryFine (`MsgPushHelper.getNewType`); `4` adalah Facebook
 
 
 * `payload[1]`: `0x00` (Reserved)
@@ -115,13 +115,21 @@ Perintah ini **dikirim setelah sinkronisasi waktu (`key = 1`)** setiap kali kone
   * `payload[1]`: `1` — SMS
   * `payload[2]`: `0` — Reserved / Aplikasi lain
   * `payload[3]`: `0` — Reserved / Aplikasi lain
-  * `payload[4]`: `1` — Facebook *(juga mengaktifkan slot Telegram di aplikasi ini)*
+  * `payload[4]`: `1` — Facebook (tidak dipakai untuk Telegram lagi)
   * `payload[5..7]`: `0, 0, 0`
   * `payload[8]`: `1` — WhatsApp
   * `payload[9..10]`: `0, 0`
 * **Array Payload:** `[1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0]`
 * **Frame Lengkap (19 byte):**
   `DF 00 10 CS 02 01 07 00 0B 01 01 00 00 01 00 00 00 01 00 00` (`CS` = checksum)
+
+### D2. Sakelar Notifikasi Versi Baru (`cmd = 2`, `key = 34`)
+
+Dikirim setelah `key = 7` (`SettingIssuedUtils.settingNewNotify`). Payload 20 byte; tiap byte
+memuat dua aplikasi: nibble bawah `show + (on << 1)`, nibble atas `(show << 4) + (on << 5)`.
+Aplikasi ini mengaktifkan panggilan & SMS (byte 0 = `0x33`), WhatsApp (byte 5 = `0x03`), dan
+**Telegram** (byte 8 = `0x30`):
+`[33 00 00 00 00 03 00 00 30 00 00 00 00 00 00 00 00 00 00 00]`
 
 ### E. Handshake Autentikasi & Bind (wajib sebelum perintah lain)
 
@@ -200,7 +208,7 @@ Karena Android membatasi pembacaan notifikasi aplikasi lain dari proses latar be
 * Mendaftarkan izin `android.permission.BIND_NOTIFICATION_LISTENER_SERVICE` di `AndroidManifest.xml`.
 * Mengimplementasikan `onListenerDisconnected()` dengan memanggil `requestRebind(ComponentName)` serta Foreground Service ringan agar tidak dimatikan sistem saat aplikasi ditutup dari *recent apps*.
 * **Filter Paket Target:**
-* **`org.telegram.messenger`:** Ambil `android.title` dan `android.text`, kirim ke Flutter/BLE dengan tipe byte **`4`**.
+* **`org.telegram.messenger`:** Ambil `android.title` dan `android.text`, kirim ke Flutter/BLE dengan tipe byte **`21`**.
 * **`com.whatsapp`:**
 * Deteksi apakah notifikasi merupakan panggilan masuk (cek `Notification.CATEGORY_CALL`, `extras.getBoolean("android.isGroupConversation") == false` dengan tag/channel panggilan, atau keberadaan `Notification.Action` terima/tolak panggilan). Jika panggilan masuk $\rightarrow$ panggil protokol **Panggilan Masuk (`cmd = 2, key = 17`)** dengan nama penelepon. Jika pesan chat biasa $\rightarrow$ kirim sebagai pesan dengan tipe byte **`8`**.
 

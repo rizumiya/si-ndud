@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -6,7 +7,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:smartwatch_app/data/protocol/s11_ble_protocol.dart';
 import 'package:smartwatch_app/data/services/s11_ble_service.dart';
+import 'package:smartwatch_app/domain/models/s11_models.dart';
 import 'package:smartwatch_app/main.dart';
+import 'package:smartwatch_app/ui/core/app_controller.dart';
 import 'package:smartwatch_app/ui/features/dashboard/view_models/s11_dashboard_view_model.dart';
 
 class FakeS11BleAdapter implements S11BleAdapter {
@@ -15,6 +18,8 @@ class FakeS11BleAdapter implements S11BleAdapter {
   final int simulatedBatteryLevel;
   final List<Uint8List> writtenPackets = <Uint8List>[];
   String? lastSavedDeviceIdReceived;
+  int scanCalls = 0;
+  final StreamController<int> _battery = StreamController<int>.broadcast();
   bool? lastForceScanReceived;
   void Function(List<int> data)? _onNotificationReceived;
   void Function()? _onDisconnected;
@@ -31,6 +36,7 @@ class FakeS11BleAdapter implements S11BleAdapter {
     void Function(String warning)? onWarning,
     void Function(String title, String details)? onGattDiscovered,
   }) async {
+    scanCalls++;
     lastSavedDeviceIdReceived = savedDeviceId;
     lastForceScanReceived = forceScan;
     _onNotificationReceived = onNotificationReceived;
@@ -48,6 +54,14 @@ class FakeS11BleAdapter implements S11BleAdapter {
 
   @override
   Future<int?> readBatteryPercentage() async => simulatedBatteryLevel;
+
+  @override
+  Stream<int> get batteryUpdates => _battery.stream;
+
+  void emitBattery(int level) => _battery.add(level);
+
+  @override
+  Future<List<int>?> readDeviceFunction() async => null;
 
   @override
   Future<bool> writeCommand(Uint8List packet) async {
@@ -72,6 +86,30 @@ void main() {
       // Frame non-DF tidak diubah.
       final Uint8List ack = S11BleProtocol.buildAckPacket(cmd: 2, key: 11);
       expect(S11BleProtocol.addSumCheck(ack), equals(ack));
+    });
+
+    test('parseIncomingSensorPacket membaca langkah (key 12) dan detak jantung (key 4) dari frame berchecksum', () {
+      Uint8List frame(int key, List<int> payload) => S11BleProtocol.addSumCheck(
+            S11BleProtocol.getSendByte(cmd: 5, key: key, payload: payload),
+          );
+
+      final S11SensorSnapshot? steps = S11BleProtocol.parseIncomingSensorPacket(
+        frame(12, <int>[0, 0, 0x04, 0xD2, 0, 0, 0x03, 0x84, 0, 0, 0, 55]),
+      );
+      expect(steps?.steps, equals(1234));
+      expect(steps?.distanceMeters, equals(900));
+      expect(steps?.calories, equals(55));
+
+      // Riwayat HR: 2 byte tanggal, 1 byte reserved, count=2, lalu 2 rekaman x 8 byte (bpm di byte ke-8).
+      final List<int> hr = <int>[
+        0x34, 0x7B, 0, 2,
+        0, 0, 0x0E, 0x10, 0, 0, 0, 72,
+        0, 0, 0x1C, 0x20, 0, 0, 0, 78,
+      ];
+      final S11SensorSnapshot? heart =
+          S11BleProtocol.parseIncomingSensorPacket(frame(4, hr), current: steps);
+      expect(heart?.heartRateBpm, equals(78));
+      expect(heart?.steps, equals(1234)); // snapshot sebelumnya tetap terjaga
     });
 
     test('buildAckPacket meniru AckPackageConfigUtils.configAck', () {
@@ -127,7 +165,7 @@ void main() {
       expect(packet[11], equals((((min & 3) << 6) | s) & 0xFF));
     });
 
-    test('buildTelegramNotificationPacket strips non-ASCII, caps at 40 chars, uses cmd=2, key=18, appType=4', () {
+    test('buildTelegramNotificationPacket strips non-ASCII, caps at 40 chars, uses cmd=2, key=18, appType=21', () {
       final Uint8List packet = S11BleProtocol.buildTelegramNotificationPacket(
         title: 'Telegram • Andi 🔥',
         content: 'Halo, ini tes pesan S11 yang sangat panjang sekali',
@@ -136,7 +174,7 @@ void main() {
       expect(packet[0], equals(0xDF));
       expect(packet[3], equals(2)); // cmd = 2
       expect(packet[5], equals(18)); // key = 18 (0x12)
-      expect(packet[8], equals(4)); // payload[0] = 4 (Telegram/Facebook slot)
+      expect(packet[8], equals(21)); // payload[0] = 21 (tipe Telegram asli)
       expect(packet[9], equals(0x00));
       expect(packet[10], equals(0x00));
 
@@ -236,172 +274,236 @@ void main() {
   });
 
   group('S11 Dashboard & BLE Service Integration Tests', () {
-    testWidgets(
-      'Persists MAC, fast-connects with saved MAC, logs [TX]/[RX], and triggers SnackBars',
-      (WidgetTester tester) async {
-        SharedPreferences.setMockInitialValues(<String, Object>{});
-        final FakeS11BleAdapter fakeAdapter =
-            FakeS11BleAdapter(simulatedBatteryLevel: 92);
-        final S11BleService bleService = S11BleService(
-          adapter: fakeAdapter,
-          clock: () => DateTime(2026, 11, 27, 22, 30, 0),
-        );
-        final S11DashboardViewModel viewModel =
-            S11DashboardViewModel(bleService: bleService);
+    const String savedMac = '41:42:1A:84:D7:98';
+    final Map<String, Object> registered = <String, Object>{
+      'app_onboarding_done': true,
+      'app_user_profile': jsonEncode(<String, Object>{
+        'name': 'Budi Santoso',
+        'gender': 1,
+        'age': 25,
+        'heightCm': 172,
+        'weightKg': 68,
+        'stepGoal': 8000,
+      }),
+    };
 
-        await tester.pumpWidget(S11CompanionApp(viewModel: viewModel));
-        await tester.pumpAndSettle();
+    Future<(FakeS11BleAdapter, S11BleService)> boot(
+      WidgetTester tester,
+      Map<String, Object> prefs,
+    ) async {
+      SharedPreferences.setMockInitialValues(prefs);
+      final FakeS11BleAdapter adapter = FakeS11BleAdapter(simulatedBatteryLevel: 92);
+      final S11BleService service = S11BleService(
+        adapter: adapter,
+        clock: () => DateTime(2026, 11, 27, 22, 30, 0),
+        batteryPollInterval: Duration.zero,
+      );
+      await tester.pumpWidget(
+        S11CompanionApp(
+          key: UniqueKey(),
+          viewModel: S11DashboardViewModel(bleService: service),
+          appController: AppController(),
+          splashDuration: Duration.zero,
+        ),
+      );
+      await tester.pumpAndSettle();
+      return (adapter, service);
+    }
 
-        // 1. Initial disconnected state with Scan Ulang button visible
-        expect(find.text('Terputus'), findsOneWidget);
-        expect(find.text('--%'), findsOneWidget);
-        expect(find.byKey(const Key('rescan_button')), findsOneWidget);
+    void expectNoLayoutError(WidgetTester tester, String where) {
+      final Object? error = tester.takeException();
+      if (error != null) {
+        final String detail = error is FlutterError ? error.toStringDeep() : '$error';
+        fail('Error tata letak di $where: $detail');
+      }
+    }
 
-        // 2. Tap Scan & Hubungkan "S11" -> auto-connects, logs [GATT], syncs time (key=1), and enables notify switch (key=7)
-        await tester.tap(find.byKey(const Key('scan_connect_button')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
-        await tester.pumpAndSettle();
+    Future<void> reveal(WidgetTester tester, Finder target) async {
+      await tester.scrollUntilVisible(
+        target,
+        150,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+    }
 
-        await tester.pump(const Duration(seconds: 10));
-        await tester.pumpAndSettle();
+    Future<void> openTab(WidgetTester tester, String key) async {
+      await tester.tap(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+    }
 
-        expect(find.text('Terhubung'), findsOneWidget);
-        expect(find.text('--%'), findsOneWidget);
-        expect(bleService.savedDeviceId, equals('41:42:1A:84:D7:98'));
-        // Handshake on connect: Verifikasi 0xF0 (jam tak membalas di tes ini -> timeout
-        // bind), lalu SyncTime, SetProfile, EnableNotify. Frame DF disisipi checksum di
-        // indeks 3, jadi cmd ada di indeks 4 dan key di indeks 6.
-        expect(
-          fakeAdapter.writtenPackets.map((Uint8List p) => (p[4], p[6])).toList(),
-          equals(<(int, int)>[(0xF0, 0), (2, 1), (2, 4), (2, 7)]),
-        );
+    List<(int, int)> cmdKeys(FakeS11BleAdapter a) =>
+        a.writtenPackets.map((Uint8List p) => (p[4], p[6])).toList();
 
-        // 2b. Tap Baca Baterai 0x180F manually -> reads 92%
-        await tester.tap(find.byKey(const Key('read_battery_button')));
-        await tester.pumpAndSettle();
-        expect(find.text('92%'), findsOneWidget);
+    testWidgets('tata letak muat di layar ponsel kecil (360x740) tanpa overflow', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(360 * 3, 740 * 3);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      final void Function(FlutterErrorDetails)? previousHandler = FlutterError.onError;
+      FlutterError.onError = (FlutterErrorDetails details) {
+        FlutterError.dumpErrorToConsole(details);
+        previousHandler?.call(details);
+      };
+      addTearDown(() => FlutterError.onError = previousHandler);
 
-        // 2c. Simulate incoming [RX] notification from 6e400003-...
-        fakeAdapter.emitIncomingNotification(<int>[0xDF, 0x00, 0x05, 0x02, 0x01, 0x01, 0x00, 0x00]);
-        await tester.pumpAndSettle();
+      // Onboarding + pendaftaran di layar sempit.
+      await boot(tester, <String, Object>{});
+      expectNoLayoutError(tester, 'onboarding');
+      await tester.tap(find.byKey(const Key('onboarding_skip_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Kenalan dulu, yuk'), findsOneWidget);
+      expectNoLayoutError(tester, 'pendaftaran');
 
-        // 3. Tap Sync Waktu Manual button -> SnackBar & TX
-        await tester.tap(find.byKey(const Key('manual_sync_time_button')));
-        await tester.pumpAndSettle();
-        expect(fakeAdapter.writtenPackets.length, equals(5));
-        expect(fakeAdapter.writtenPackets.last[6], equals(1));
+      // Dashboard terhubung: setiap tab dirender tanpa overflow.
+      final (FakeS11BleAdapter adapter, _) = await boot(tester, <String, Object>{
+        ...registered,
+        's11_saved_remote_id': savedMac,
+      });
+      await tester.pump(const Duration(seconds: 12));
+      await tester.pumpAndSettle();
+      expect(adapter.scanCalls, equals(1));
+      expectNoLayoutError(tester, 'beranda');
+      for (final String tab in <String>['nav_control', 'nav_log', 'nav_profile', 'nav_home']) {
+        await openTab(tester, tab);
+        expectNoLayoutError(tester, tab);
+      }
+    });
 
-        // 4. Tap Test Notifikasi Telegram (Byte 4) -> ASCII sanitized & capped
-        final Finder telegramBtn =
-            find.byKey(const Key('test_telegram_notification_button'));
-        await tester.ensureVisible(telegramBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(telegramBtn);
-        await tester.pumpAndSettle();
-        expect(fakeAdapter.writtenPackets.length, equals(6));
-        expect(fakeAdapter.writtenPackets.last[6], equals(18)); // key = 18
-        expect(fakeAdapter.writtenPackets.last[9], equals(4)); // appType = 4
-        expect(
-          ascii.decode(fakeAdapter.writtenPackets.last.sublist(12)),
-          equals('Telegram - Andi: Halo, ini tes pesan S11'),
-        );
+    testWidgets('alur awal: onboarding -> daftar data diri -> dashboard', (WidgetTester tester) async {
+      final (FakeS11BleAdapter adapter, _) = await boot(tester, <String, Object>{});
 
-        // 5. Tap Test Panggilan WhatsApp (Key 17)
-        final Finder whatsappCallBtn =
-            find.byKey(const Key('test_whatsapp_call_button'));
-        await tester.ensureVisible(whatsappCallBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(whatsappCallBtn);
-        await tester.pumpAndSettle();
-        expect(fakeAdapter.writtenPackets.length, equals(7));
-        expect(fakeAdapter.writtenPackets.last[6], equals(17)); // key = 17
-        expect(fakeAdapter.writtenPackets.last[9], equals(1)); // status = 1
-        expect(
-          ascii.decode(fakeAdapter.writtenPackets.last.sublist(11)),
-          equals('WhatsApp - Budi Santoso'),
-        );
+      // Onboarding 3 halaman.
+      expect(find.text('Sambungkan jam S11-mu'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('onboarding_next_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Pantau kesehatan harian'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('onboarding_next_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Notifikasi di pergelangan'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('onboarding_next_button')));
+      await tester.pumpAndSettle();
 
-        // 6. Tap Stop Dering (Key 17, status = 0)
-        final Finder endCallBtn =
-            find.byKey(const Key('end_whatsapp_call_button'));
-        await tester.ensureVisible(endCallBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(endCallBtn);
-        await tester.pumpAndSettle();
-        expect(fakeAdapter.writtenPackets.length, equals(8));
-        expect(fakeAdapter.writtenPackets.last[6], equals(17)); // key = 17
-        expect(fakeAdapter.writtenPackets.last[9], equals(0)); // status = 0
+      // Pendaftaran: validasi lalu isi data.
+      expect(find.text('Kenalan dulu, yuk'), findsOneWidget);
+      final Finder submit = find.byKey(const Key('register_submit_button'));
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(find.text('Isi nama dulu ya'), findsOneWidget);
 
-        // 6b. Tap Test Getar Jam (Find Watch - Key 11)
-        final Finder findWatchBtn =
-            find.byKey(const Key('test_find_bracelet_button'));
-        await tester.ensureVisible(findWatchBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(findWatchBtn);
-        await tester.pumpAndSettle();
-        expect(fakeAdapter.writtenPackets.length, equals(9));
-        expect(fakeAdapter.writtenPackets.last[6], equals(11)); // key = 11
-        expect(fakeAdapter.writtenPackets.last[9], equals(1)); // vibrate = 1
+      await tester.enterText(find.byKey(const Key('register_name_field')), 'Budi Santoso');
+      await tester.enterText(find.byKey(const Key('register_age_field')), '25');
+      await tester.enterText(find.byKey(const Key('register_height_field')), '172');
+      await tester.enterText(find.byKey(const Key('register_weight_field')), '68');
+      await tester.ensureVisible(submit);
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
 
-        // 7. Verify [GATT], [TX] & [RX] logs appear in Inspector Paket BLE
-        final Finder findWatchLog = find.textContaining(
-          '[TX] Find Watch / Test Getar (cmd=2, key=11)',
-        );
-        await tester.scrollUntilVisible(
-          findWatchLog,
-          200,
-          scrollable: find.byType(Scrollable).first,
-        );
-        expect(findWatchLog, findsOneWidget);
-        final Finder gattLogFinder = find.textContaining('[GATT] Service 6e400001');
-        await tester.scrollUntilVisible(
-          gattLogFinder,
-          200,
-          scrollable: find.byType(Scrollable).first,
-        );
-        expect(gattLogFinder, findsOneWidget);
-        expect(
-          find.textContaining('[RX] Notify 6e400003 (8 byte)'),
-          findsOneWidget,
-        );
-        expect(
-          find.textContaining('[TX] Push Telegram (cmd=2, key=18, byte=4)'),
-          findsOneWidget,
-        );
-        expect(
-          find.textContaining('[TX] Panggilan WhatsApp Masuk (cmd=2, key=17, status=1)'),
-          findsOneWidget,
-        );
-        expect(
-          find.textContaining('[TX] Panggilan WhatsApp Berakhir (cmd=2, key=17, status=0)'),
-          findsOneWidget,
-        );
+      // Masuk dashboard; tanpa jam tersimpan tidak ada koneksi otomatis.
+      expect(find.byKey(const Key('home_greeting_name')), findsOneWidget);
+      expect(find.text('Budi'), findsOneWidget);
+      expect(adapter.scanCalls, equals(0));
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('app_user_profile'), contains('Budi Santoso'));
+      expect(prefs.getBool('app_onboarding_done'), isTrue);
+    });
 
-        // 8. Scroll back to top, disconnect, and test fast-path saved MAC + Scan Ulang button
-        await tester.drag(find.byType(ListView), const Offset(0, 1800));
-        await tester.pumpAndSettle();
-        final Finder disconnectBtn = find.byKey(const Key('disconnect_button'));
-        await tester.ensureVisible(disconnectBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(disconnectBtn);
-        await tester.pumpAndSettle();
-        expect(find.textContaining('MAC Tersimpan: 41:42:1A:84:D7:98'), findsOneWidget);
+    testWidgets('sambung otomatis, handshake memakai profil, baterai real-time', (WidgetTester tester) async {
+      final (FakeS11BleAdapter adapter, _) = await boot(tester, <String, Object>{
+        ...registered,
+        's11_saved_remote_id': savedMac,
+      });
 
-        await tester.tap(find.byKey(const Key('rescan_button')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 800));
-        await tester.pumpAndSettle();
-        expect(fakeAdapter.lastForceScanReceived, isTrue);
-        // Biarkan timeout bind handshake (4 detik) selesai agar tidak ada timer tersisa.
-        await tester.pump(const Duration(seconds: 10));
-      },
-    );
+      // Dibuka -> langsung menyambung ke MAC tersimpan tanpa scan ulang.
+      await tester.pump(const Duration(seconds: 12));
+      await tester.pumpAndSettle();
+      expect(adapter.scanCalls, equals(1));
+      expect(adapter.lastSavedDeviceIdReceived, equals(savedMac));
+      expect(adapter.lastForceScanReceived, isFalse);
+      expect(find.text('Terhubung'), findsWidgets);
+
+      // Urutan handshake: verifikasi, waktu, profil, sakelar notifikasi (lama+baru), fitur, kesehatan.
+      expect(
+        cmdKeys(adapter),
+        equals(<(int, int)>[(0xF0, 0), (2, 1), (2, 4), (2, 7), (2, 34), (25, 0), (5, 6)]),
+      );
+
+      // Profil jam = data pendaftaran (laki-laki, 25 th, 172 cm, 68 kg).
+      final Uint8List profile = adapter.writtenPackets.firstWhere((Uint8List p) => p[4] == 2 && p[6] == 4);
+      expect(profile.sublist(9, 13), equals(<int>[0x99, 86, 8, 0x80]));
+
+      // Baterai terbaca otomatis setelah koneksi, lalu mengikuti notifikasi jam.
+      expect(find.text('92%'), findsOneWidget);
+      adapter.emitBattery(64);
+      await tester.pumpAndSettle();
+      expect(find.text('64%'), findsOneWidget);
+    });
+
+    testWidgets('kontrol: Telegram tipe 21, cari jam, log, dan ubah profil terkirim ke jam', (WidgetTester tester) async {
+      final (FakeS11BleAdapter adapter, _) = await boot(tester, <String, Object>{
+        ...registered,
+        's11_saved_remote_id': savedMac,
+      });
+      await tester.pump(const Duration(seconds: 12));
+      await tester.pumpAndSettle();
+      final int baseline = adapter.writtenPackets.length;
+
+      await openTab(tester, 'nav_control');
+
+      // Telegram memakai tipe 21 (bukan slot Facebook = 4).
+      final Finder telegram = find.byKey(const Key('test_telegram_notification_button'));
+      await reveal(tester, telegram);
+      await tester.tap(telegram);
+      await tester.pumpAndSettle();
+      expect(adapter.writtenPackets.length, equals(baseline + 1));
+      final Uint8List tg = adapter.writtenPackets.last;
+      expect(tg[6], equals(18));
+      expect(tg[9], equals(21));
+      expect(ascii.decode(tg.sublist(12)), equals('Telegram - Andi: Halo, ini tes pesan S11'));
+
+      final Finder find1 = find.byKey(const Key('test_find_bracelet_button'));
+      await reveal(tester, find1);
+      await tester.tap(find1);
+      await tester.pumpAndSettle();
+      expect(adapter.writtenPackets.last[6], equals(11));
+      expect(adapter.writtenPackets.last[9], equals(1));
+
+      final Finder syncTime = find.byKey(const Key('manual_sync_time_button'));
+      await reveal(tester, syncTime);
+      await tester.tap(syncTime);
+      await tester.pumpAndSettle();
+      expect(adapter.writtenPackets.last[6], equals(1));
+      await reveal(tester, find.byKey(const Key('last_sync_time_text')));
+      expect(find.textContaining('2026-11-27 22:30:00'), findsOneWidget);
+
+      // Log menampilkan paket Telegram bertipe 21.
+      await openTab(tester, 'nav_log');
+      expect(find.textContaining('Push Telegram (cmd=2, key=18, tipe=21)'), findsWidgets);
+
+      // Ubah profil -> langsung dikirim ulang ke jam (berat 68 -> 70 kg).
+      await openTab(tester, 'nav_profile');
+      expect(find.byKey(const Key('profile_name_text')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('edit_profile_button')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('register_weight_field')), '70');
+      final Finder save = find.byKey(const Key('register_submit_button'));
+      await tester.ensureVisible(save);
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      final Uint8List updated = adapter.writtenPackets.last;
+      expect((updated[4], updated[6]), equals((2, 4)));
+      expect(updated.sublist(9, 13), equals(<int>[0x99, 86, 8, 0xC0])); // (70 & 7) << 5 = 0xC0
+
+      // Putuskan koneksi dari profil.
+      await tester.tap(find.byKey(const Key('disconnect_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Terputus'), findsWidgets);
+    });
 
     test('auth handshake: verifikasi -> unlock -> info -> bind digerakkan balasan jam', () async {
       SharedPreferences.setMockInitialValues(<String, Object>{});
       final FakeS11BleAdapter adapter = FakeS11BleAdapter();
-      final S11BleService service = S11BleService(adapter: adapter);
+      final S11BleService service = S11BleService(adapter: adapter, batteryPollInterval: Duration.zero);
 
       Uint8List watchFrame(int cmd, List<int> payload) => S11BleProtocol.addSumCheck(
             S11BleProtocol.getSendByte(cmd: cmd, key: 0, payload: payload),
@@ -440,7 +542,7 @@ void main() {
         S11BleProtocol.buildAckPacket(cmd: 3, key: 0),
       );
       await connecting;
-      expect(adapter.writtenPackets.last[4], equals(2)); // enable notify (cmd=2) terakhir
+      expect(adapter.writtenPackets.last[4], equals(5)); // sinkron kesehatan terakhir
       expect(service.statusMessage, isNot(contains('belum menyelesaikan')));
     });
   });

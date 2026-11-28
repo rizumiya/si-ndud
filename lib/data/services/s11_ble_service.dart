@@ -7,6 +7,7 @@ import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../domain/models/s11_models.dart';
+import '../../domain/models/user_profile.dart';
 import '../protocol/s11_ble_protocol.dart';
 
 /// Abstraksi operasi BLE tingkat rendah agar `S11BleService` dapat berjalan
@@ -29,6 +30,13 @@ abstract class S11BleAdapter {
 
   Future<int?> readBatteryPercentage();
 
+  /// Pembaruan baterai real-time dari notifikasi `0x2A19` (jika jam mendukung NOTIFY).
+  Stream<int> get batteryUpdates;
+
+  /// Membaca karakteristik fungsi perangkat `0x2A28` (service `0x180A`) berisi
+  /// bitmask fitur jam; `null` jika tidak tersedia.
+  Future<List<int>?> readDeviceFunction();
+
   Future<bool> writeCommand(Uint8List packet);
 }
 
@@ -38,12 +46,19 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
   BluetoothCharacteristic? _writeCharacteristic;
   BluetoothCharacteristic? _notifyCharacteristic;
   BluetoothCharacteristic? _batteryCharacteristic;
+  BluetoothCharacteristic? _functionCharacteristic;
 
   StreamSubscription<List<ScanResult>>? _scanSubscription;
   StreamSubscription<BluetoothConnectionState>? _connectionSubscription;
   StreamSubscription<BluetoothBondState>? _bondSubscription;
   StreamSubscription<List<int>>? _notifySubscription;
+  StreamSubscription<List<int>>? _batterySubscription;
+  final StreamController<int> _batteryController =
+      StreamController<int>.broadcast();
   Future<void>? _ongoingDiscovery;
+
+  @override
+  Stream<int> get batteryUpdates => _batteryController.stream;
 
   @override
   Future<void> scanAndConnect({
@@ -320,6 +335,28 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
       }
     }
 
+    // Baterai real-time: 0x2A19 mendukung NOTIFY, jadi tidak perlu polling tombol.
+    final BluetoothCharacteristic? batteryChar = _batteryCharacteristic;
+    await _batterySubscription?.cancel();
+    _batterySubscription = null;
+    if (batteryChar != null && batteryChar.properties.notify) {
+      _batterySubscription = batteryChar.onValueReceived.listen(
+        (List<int> value) {
+          if (value.isNotEmpty) {
+            _batteryController.add((value[0] & 0xFF).clamp(0, 100));
+          }
+        },
+        onError: (_) {
+          // Abaikan error stream baterai agar sesi BLE tidak terganggu
+        },
+      );
+      try {
+        await batteryChar.setNotifyValue(true);
+      } catch (_) {
+        // Polling di S11BleService menjadi cadangan jika notify baterai ditolak
+      }
+    }
+
     // Beri jeda 200ms setelah setNotifyValue sebelum menulis paket sinkronisasi waktu
     await Future<void>.delayed(const Duration(milliseconds: 200));
 
@@ -376,9 +413,15 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
 
       BluetoothService? primaryService;
       BluetoothCharacteristic? batteryChar;
+      BluetoothCharacteristic? functionChar;
       for (final BluetoothService service in services) {
         if (service.uuid == S11BleService.primaryServiceUuid) {
           primaryService = service;
+        }
+        if (service.uuid == Guid('180a')) {
+          for (final BluetoothCharacteristic c in service.characteristics) {
+            if (c.uuid == Guid('2a28')) functionChar = c;
+          }
         }
         if (service.uuid == S11BleService.batteryServiceUuid ||
             service.uuid == Guid('180f')) {
@@ -414,6 +457,7 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
       }
 
       _batteryCharacteristic = batteryChar;
+      _functionCharacteristic = functionChar;
       _writeCharacteristic = writeChar;
       _notifyCharacteristic = notifyChar;
     } finally {
@@ -432,6 +476,13 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
     final List<int> data = await characteristic.read();
     if (data.isEmpty) return null;
     return (data[0] & 0xFF).clamp(0, 100);
+  }
+
+  @override
+  Future<List<int>?> readDeviceFunction() async {
+    final BluetoothCharacteristic? characteristic = _functionCharacteristic;
+    if (characteristic == null) return null;
+    return characteristic.read();
   }
 
   @override
@@ -525,6 +576,7 @@ class FlutterBluePlusS11Adapter implements S11BleAdapter {
   void _clearCharacteristics() {
     _connectedDevice = null;
     _writeCharacteristic = null;
+    _functionCharacteristic = null;
     _notifyCharacteristic = null;
     _batteryCharacteristic = null;
   }
@@ -539,8 +591,48 @@ class S11BleService {
   S11BleService({
     S11BleAdapter? adapter,
     DateTime Function()? clock,
+    this.batteryPollInterval = const Duration(seconds: 30),
   })  : _adapter = adapter ?? FlutterBluePlusS11Adapter(),
-        _clock = clock ?? DateTime.now;
+        _clock = clock ?? DateTime.now {
+    _batteryUpdatesSubscription = _adapter.batteryUpdates.listen(
+      (int level) {
+        _batteryLevel = level;
+        _notifyStateChanged();
+      },
+    );
+  }
+
+  /// Selang polling baterai cadangan saat terhubung (`Duration.zero` = nonaktif).
+  final Duration batteryPollInterval;
+  StreamSubscription<int>? _batteryUpdatesSubscription;
+  Timer? _batteryPollTimer;
+
+  void _startBatteryPolling() {
+    _batteryPollTimer?.cancel();
+    _batteryPollTimer = null;
+    if (batteryPollInterval <= Duration.zero) return;
+    _batteryPollTimer = Timer.periodic(batteryPollInterval, (Timer _) {
+      if (isConnected) unawaited(readBatteryLevel(silent: true));
+    });
+  }
+
+  void _stopBatteryPolling() {
+    _batteryPollTimer?.cancel();
+    _batteryPollTimer = null;
+  }
+
+  S11UserProfile? _userProfile;
+
+  /// Profil pengguna dari pendaftaran; dikirim ke jam lewat `setProfile`.
+  S11UserProfile? get userProfile => _userProfile;
+
+  /// Menyimpan profil dan, bila jam terhubung, langsung mengirimnya ke jam.
+  Future<void> updateUserProfile(S11UserProfile profile) async {
+    _userProfile = profile;
+    if (isConnected) {
+      await sendUserProfile();
+    }
+  }
 
   static const String targetDeviceName = 'S11';
   static const String _savedRemoteIdKey = 's11_saved_remote_id';
@@ -598,6 +690,8 @@ class S11BleService {
   S11FrameAssembler _assembler = S11FrameAssembler();
   int _verificationCode = 0;
   Completer<bool>? _bindCompleter;
+  Completer<bool>? _featureAckCompleter;
+  bool _pendingHistorySync = false;
   String? _userCode;
 
   S11SensorSnapshot _sensorSnapshot = const S11SensorSnapshot();
@@ -692,6 +786,7 @@ class S11BleService {
         },
         onNotificationReceived: _handleIncomingNotification,
         onDisconnected: () {
+          _stopBatteryPolling();
           _status = S11ConnectionStatus.disconnected;
           _connectedDeviceId = null;
           _statusMessage = 'Koneksi BLE ke $targetDeviceName terputus.';
@@ -723,6 +818,13 @@ class S11BleService {
       await sendUserProfile();
       await Future<void>.delayed(const Duration(milliseconds: 150));
       await enableNotifySwitches();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await enableNewNotifySwitches();
+      await _readDeviceFeatures();
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      await syncHealthData();
+      unawaited(readBatteryLevel(silent: true));
+      _startBatteryPolling();
       if (!bound) {
         notifyWarning ??=
             'Jam belum menyelesaikan verifikasi/bind (cek Inspector [RX]).';
@@ -742,6 +844,7 @@ class S11BleService {
 
   /// Memutuskan koneksi BLE dari smartwatch S11.
   Future<void> disconnect() async {
+    _stopBatteryPolling();
     await _adapter.disconnect();
     _status = S11ConnectionStatus.disconnected;
     _connectedDeviceId = null;
@@ -750,7 +853,7 @@ class S11BleService {
   }
 
   /// Membaca persentase baterai dari Service `0x180F` (`0x2A19` -> `data[0] & 0xFF`).
-  Future<int?> readBatteryLevel() async {
+  Future<int?> readBatteryLevel({bool silent = false}) async {
     try {
       final int? level = await _adapter.readBatteryPercentage();
       if (level != null) {
@@ -759,8 +862,10 @@ class S11BleService {
       }
       return level;
     } catch (error) {
-      _statusMessage = 'Gagal membaca baterai (0x180F): $error';
-      _notifyStateChanged();
+      if (!silent) {
+        _statusMessage = 'Gagal membaca baterai (0x180F): $error';
+        _notifyStateChanged();
+      }
       return null;
     }
   }
@@ -787,7 +892,15 @@ class S11BleService {
   /// Mengirim profil pengguna (`setProfile`, `cmd = 2, key = 4`), dikirim
   /// HryFine segera setelah koneksi dan notify aktif.
   Future<Uint8List> sendUserProfile() async {
-    final Uint8List packet = S11BleProtocol.buildSetProfilePacket();
+    final S11UserProfile? profile = _userProfile;
+    final Uint8List packet = profile == null
+        ? S11BleProtocol.buildSetProfilePacket()
+        : S11BleProtocol.buildSetProfilePacket(
+            gender: profile.gender,
+            age: profile.age,
+            height: profile.heightCm,
+            weight: profile.weightKg,
+          );
     final bool sent = await _sendPacket(
       title: 'Set Profile (cmd=2, key=4)',
       packet: packet,
@@ -855,7 +968,7 @@ class S11BleService {
   }
 
   /// Mengirim paket Pengaktif Sakelar Notifikasi (`cmd = 2, key = 7`) agar
-  /// smartwatch S11 mengaktifkan penerimaan Call, SMS, Telegram/Facebook, dan WhatsApp.
+  /// smartwatch S11 mengaktifkan penerimaan Call, SMS, dan WhatsApp.
   Future<Uint8List> enableNotifySwitches() async {
     final Uint8List packet = S11BleProtocol.buildEnableNotifySwitchesPacket();
     final bool sent = await _sendPacket(
@@ -867,6 +980,24 @@ class S11BleService {
       successMessage: 'Sakelar notifikasi (cmd=2, key=7) diaktifkan di S11.',
       previewMessage:
           'Paket Enable Notify Switch dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+    );
+    _notifyStateChanged();
+    return packet;
+  }
+
+  /// Sakelar notifikasi versi baru (`cmd = 2, key = 34`) termasuk Telegram asli.
+  Future<Uint8List> enableNewNotifySwitches() async {
+    final Uint8List packet =
+        S11BleProtocol.buildEnableNewNotifySwitchesPacket();
+    final bool sent = await _sendPacket(
+      title: 'Enable Notify Switch Baru (cmd=2, key=34)',
+      packet: packet,
+    );
+    _statusMessage = _buildTxStatusMessage(
+      sent: sent,
+      successMessage: 'Sakelar notifikasi baru (cmd=2, key=34) dikirim ke S11.',
+      previewMessage:
+          'Paket Notify Switch Baru dibuat (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
     );
     _notifyStateChanged();
     return packet;
@@ -891,7 +1022,7 @@ class S11BleService {
     return packet;
   }
 
-  /// Mengirim Push Notifikasi Telegram (`cmd = 2, key = 18`, byte tipe aplikasi = `4`).
+  /// Mengirim Push Notifikasi Telegram (`cmd = 2, key = 18`, tipe aplikasi Telegram = `21`).
   Future<Uint8List> sendTelegramTestNotification({
     String title = 'Telegram - Andi',
     String content = 'Halo, ini tes pesan S11',
@@ -901,14 +1032,14 @@ class S11BleService {
       content: content,
     );
     final bool sent = await _sendPacket(
-      title: 'Push Telegram (cmd=2, key=18, byte=4)',
+      title: 'Push Telegram (cmd=2, key=18, tipe=21)',
       packet: packet,
     );
     _statusMessage = _buildTxStatusMessage(
       sent: sent,
-      successMessage: 'Notifikasi Telegram (byte 4) terkirim ke S11.',
+      successMessage: 'Notifikasi Telegram terkirim ke S11.',
       previewMessage:
-          'Paket Telegram (byte 4) siap (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
+          'Paket Telegram siap (${packet.length} byte) — hubungkan S11 untuk kirim via GATT.',
     );
     _notifyStateChanged();
     return packet;
@@ -991,19 +1122,73 @@ class S11BleService {
     );
     _statusMessage = 'RX 6e400003: $hex';
 
-    final S11SensorSnapshot? parsed = S11BleProtocol.parseIncomingSensorPacket(
-      bytes,
-      current: _sensorSnapshot,
-    );
-    if (parsed != null) {
-      _sensorSnapshot = parsed;
-    }
-
     final Uint8List? frame = _assembler.feed(bytes);
     if (frame != null) {
       unawaited(_processFrame(frame));
     }
     _notifyStateChanged();
+  }
+
+  /// Meminta data kesehatan: aktifkan langkah real-time, lalu (setelah ACK jam)
+  /// sinkron seluruh riwayat (detak jantung, langkah, tidur, dst.).
+  Future<Uint8List> syncHealthData() async {
+    _pendingHistorySync = true;
+    final Uint8List packet = S11BleProtocol.buildRealTimeStepSwitchPacket();
+    final bool sent = await _sendPacket(
+      title: 'Langkah Real-time ON (cmd=5, key=6)',
+      packet: packet,
+    );
+    _statusMessage = _buildTxStatusMessage(
+      sent: sent,
+      successMessage: 'Permintaan data kesehatan terkirim ke S11.',
+      previewMessage:
+          'Paket sinkron kesehatan dibuat — hubungkan S11 untuk kirim via GATT.',
+    );
+    _notifyStateChanged();
+    return packet;
+  }
+
+  bool? _supportsBlePushCall;
+
+  /// `true` jika jam menandai dukungan push panggilan lewat BLE (`0x2A28`, byte 14 bit 5).
+  bool? get supportsBlePushCall => _supportsBlePushCall;
+
+  /// Membaca `0x2A28` dan mencatat fitur jam (meniru `isBLE3` / `isPushCall` HryFine).
+  Future<void> _readDeviceFeatures() async {
+    try {
+      // HryFine membaca 0x2A28 hanya setelah jam meng-ACK cmd=25 (Get Features).
+      final Completer<bool> ackCompleter = Completer<bool>();
+      _featureAckCompleter = ackCompleter;
+      await requestDeviceFeatures();
+      await ackCompleter.future
+          .timeout(const Duration(seconds: 2), onTimeout: () => false);
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+
+      final List<int>? data = await _adapter.readDeviceFunction();
+      if (data == null || data.isEmpty) return;
+      final Uint8List bytes = Uint8List.fromList(data);
+      final bool isBle3 = bytes.length > 1 && (bytes[1] & 0x80) == 0x80;
+      final bool pushCall = bytes.length >= 15 && (bytes[14] & 0x20) == 0x20;
+      _supportsBlePushCall = !isBle3 || pushCall;
+      _appendLog(
+        direction: 'GATT',
+        title: '[Fitur] 0x2A28 (${bytes.length} byte)',
+        packet: bytes,
+        transmittedOverBle: true,
+        customDetails: '${S11BleProtocol.toHexString(bytes)}\n'
+            'isBLE3=$isBle3 • isPushCall=$pushCall • '
+            'push panggilan BLE: ${_supportsBlePushCall! ? "didukung" : "TIDAK didukung"}',
+      );
+      _notifyStateChanged();
+    } catch (error) {
+      _appendLog(
+        direction: 'GATT',
+        title: '[Fitur] gagal membaca 0x2A28',
+        packet: Uint8List(0),
+        transmittedOverBle: false,
+        customDetails: error.toString(),
+      );
+    }
   }
 
   /// Mengirim paket verifikasi dan menunggu jam menyelesaikan rantai
@@ -1058,6 +1243,23 @@ class S11BleService {
 
     // ACK dari jam (0xFD): [FD,00,05,cs,cmd,key,paramHi,paramLo,status]
     if (frame[0] == S11BleProtocol.ackResponseHeader) {
+      if (frame.length >= 9 && frame[4] == S11BleProtocol.cmdDeviceInfo && frame[8] == 1) {
+        final Completer<bool>? featureAck = _featureAckCompleter;
+        if (featureAck != null && !featureAck.isCompleted) {
+          featureAck.complete(true);
+        }
+      }
+      if (frame.length >= 9 &&
+          frame[4] == S11BleProtocol.cmdSportInfo &&
+          frame[5] == S11BleProtocol.keyRealTimeStep &&
+          frame[8] == 1 &&
+          _pendingHistorySync) {
+        _pendingHistorySync = false;
+        await _sendPacket(
+          title: 'Sinkron Semua Riwayat (cmd=5, key=1)',
+          packet: S11BleProtocol.buildSyncAllHistoryPacket(),
+        );
+      }
       if (frame.length >= 9 &&
           frame[4] == S11BleProtocol.cmdBindDevice &&
           frame[8] == 1) {
@@ -1086,6 +1288,17 @@ class S11BleService {
       title: 'ACK ke jam (cmd=$cmd, key=$key)',
       packet: S11BleProtocol.buildAckPacket(cmd: cmd, key: key),
     );
+
+    if (cmd == S11BleProtocol.cmdSportInfo) {
+      final S11SensorSnapshot? parsed =
+          S11BleProtocol.parseIncomingSensorPacket(
+        frame,
+        current: _sensorSnapshot,
+      );
+      if (parsed != null) {
+        _sensorSnapshot = parsed;
+      }
+    }
 
     switch (cmd) {
       case S11BleProtocol.cmdFirmwareQuery:
@@ -1150,6 +1363,8 @@ class S11BleService {
   }
 
   void dispose() {
+    _stopBatteryPolling();
+    _batteryUpdatesSubscription?.cancel();
     _stateChanges.close();
   }
 }
