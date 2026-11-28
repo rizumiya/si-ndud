@@ -651,6 +651,7 @@ void main() {
       await tester.pump(const Duration(seconds: 12));
       await tester.pumpAndSettle();
       expect(adapter.scanCalls, equals(1));
+      final int beforeToggle = adapter.writtenPackets.length;
       // Tanpa ACK sama sekali, peringatan koneksi memang pantas muncul.
       expect(service.statusMessage, contains('Jam belum merespons'));
 
@@ -663,12 +664,18 @@ void main() {
       await reveal(tester, h24);
       await tester.tap(h24);
       await tester.pump();
-      await tester.pump(const Duration(seconds: 2)); // lewat batas tunggu jawaban jam
+      await tester.pump(const Duration(seconds: 8)); // lewat dua kali batas tunggu jawaban jam
       await tester.pump();
       expect(
-        find.text('Pengaturan disimpan di HP, tetapi jam tidak menjawab. Fitur ini mungkin tidak didukung jam.'),
+        find.text('Pengaturan disimpan di HP, tetapi jam belum mengonfirmasi. Nyalakan layar jam lalu coba lagi.'),
         findsOneWidget,
       );
+      // Paket yang tak dijawab dikirim ulang satu kali.
+      final List<Uint8List> repeats = adapter.writtenPackets
+          .skip(beforeToggle)
+          .where((Uint8List p) => p[4] == 2 && p[6] == 26)
+          .toList();
+      expect(repeats.length, equals(2));
     });
 
     testWidgets('notifikasi nyata Telegram/WhatsApp diteruskan ke jam sesuai sakelar', (WidgetTester tester) async {

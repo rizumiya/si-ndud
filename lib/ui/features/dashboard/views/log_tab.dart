@@ -74,7 +74,7 @@ class LogScreen extends StatelessWidget {
               background: AppTheme.sun,
               foreground: AppTheme.sunDeep,
               title: 'Angkat tangan, layar menyala',
-              subtitle: 'Ditahan: S11 tidak menjawab perintah ini',
+              subtitle: 'Ditahan: jam menerima perintah, tetapi layar belum menyala',
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                   builder: (_) => RangeScreen(

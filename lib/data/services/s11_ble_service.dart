@@ -653,21 +653,42 @@ class S11BleService {
     if (!isConnected) return BandSendResult.notConnected;
     // [packet] belum bercheksum: cmd di indeks 3, key di indeks 5.
     final int waiterKey = (packet[3] << 8) | packet[5];
-    Completer<bool>? waiter;
-    if (waitForAck) {
-      waiter = Completer<bool>();
+    final DateTime startedAt = _clock();
+    _lastBandSend[waiterKey] = startedAt;
+
+    // Jam yang layarnya mati bisa membalas lambat: tunggu, kirim ulang sekali, tunggu lagi.
+    Duration waiting = const Duration(milliseconds: 2500);
+
+    Future<bool> attempt() async {
+      final Completer<bool> waiter = Completer<bool>();
       _ackWaiters[waiterKey] = waiter;
+      final bool sent = await _sendPacket(title: title, packet: packet);
+      if (!sent) {
+        _ackWaiters.remove(waiterKey);
+        throw StateError('write gagal');
+      }
+      return waiter.future.timeout(
+        waiting,
+        onTimeout: () => false,
+      );
     }
-    final bool sent = await _sendPacket(title: title, packet: packet);
-    if (!sent) {
+
+    if (!waitForAck) {
+      final bool sent = await _sendPacket(title: title, packet: packet);
+      return sent ? BandSendResult.acknowledged : BandSendResult.notConnected;
+    }
+    bool ok;
+    try {
+      ok = await attempt();
+      if (!ok) {
+        _event('Jam belum menjawab, mengirim ulang: $title');
+        waiting = const Duration(seconds: 4);
+        ok = await attempt();
+      }
+    } on StateError {
       _ackWaiters.remove(waiterKey);
       return BandSendResult.notConnected;
     }
-    if (waiter == null) return BandSendResult.acknowledged;
-    final bool ok = await waiter.future.timeout(
-      const Duration(milliseconds: 1500),
-      onTimeout: () => false,
-    );
     _ackWaiters.remove(waiterKey);
     if (!ok) _event('Jam tidak menjawab: $title');
     return ok ? BandSendResult.acknowledged : BandSendResult.noReply;
@@ -772,6 +793,7 @@ class S11BleService {
   Completer<bool>? _bindCompleter;
   bool _verificationAcked = false;
   final Map<int, Completer<bool>> _ackWaiters = <int, Completer<bool>>{};
+  final Map<int, DateTime> _lastBandSend = <int, DateTime>{};
   Completer<bool>? _featureAckCompleter;
   bool _pendingHistorySync = false;
   String? _userCode;
@@ -1353,15 +1375,28 @@ class S11BleService {
     if (frame[0] == S11BleProtocol.ackResponseHeader) {
       if (frame.length >= 9) {
         // Bangunkan pengirim pengaturan yang menunggu jawaban jam ini.
-        final Completer<bool>? waiter = _ackWaiters[(frame[4] << 8) | frame[5]];
-        if (waiter != null && !waiter.isCompleted) waiter.complete(frame[8] == 1);
+        final int ackKey = (frame[4] << 8) | frame[5];
+        final Completer<bool>? waiter = _ackWaiters[ackKey];
+        if (waiter != null && !waiter.isCompleted) {
+          waiter.complete(frame[8] == 1);
+          final DateTime? sentAt = _lastBandSend[ackKey];
+          if (sentAt != null) {
+            final Duration took = _clock().difference(sentAt);
+            if (took > const Duration(seconds: 1)) {
+              _event('Jam menjawab lambat (key ${frame[5]}, ${(took.inMilliseconds / 1000).toStringAsFixed(1)} dtk)');
+            }
+          }
+        } else if (_lastBandSend[ackKey] != null &&
+            _clock().difference(_lastBandSend[ackKey]!) < const Duration(seconds: 60)) {
+          _event('Jawaban jam datang terlambat (key ${frame[5]})');
+        }
         if (frame[4] == S11BleProtocol.cmdFirmwareQuery && frame[8] == 1) {
           _verificationAcked = true;
         }
       }
       if (frame.length >= 9 && frame[4] == S11BleProtocol.cmdSettingsAndNotification && frame[8] != 1) {
         _statusMessage =
-            'Jam tidak menerima salah satu pengaturan. Fitur ini mungkin tidak didukung jam.';
+            'Jam menolak salah satu pengaturan. Coba lagi dengan layar jam menyala.';
         _event('Jam menolak pengaturan (key ${frame[5]})');
       }
       if (frame.length >= 9 && frame[4] == S11BleProtocol.cmdDeviceInfo && frame[8] == 1) {

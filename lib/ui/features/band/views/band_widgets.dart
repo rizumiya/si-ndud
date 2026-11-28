@@ -297,7 +297,7 @@ void reportSend(BuildContext context, BandSendResult result) {
       BandSendResult.notConnected =>
         'Pengaturan disimpan. Jam akan diperbarui saat tersambung.',
       BandSendResult.noReply =>
-        'Pengaturan disimpan di HP, tetapi jam tidak menjawab. Fitur ini mungkin tidak didukung jam.',
+        'Pengaturan disimpan di HP, tetapi jam belum mengonfirmasi. Nyalakan layar jam lalu coba lagi.',
     },
   );
 }

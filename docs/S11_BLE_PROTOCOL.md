@@ -183,7 +183,7 @@ menampilkan apa pun di jam.
 | Pengingat duduk lama | `5` | `[lewatiMakanSiang, aktif, ambangHi, ambangLo, (menit-30)/15, jamMulai, jamAkhir, mask]` |
 | Tangan pemakaian | `6` | `[1 = kiri, 2 = kanan]` |
 | Mode hemat daya | `cmd = 26, key = 9` | `[0/1]` (`settingPowerSave`; `cmd 2 key 8` tidak dijawab S11) |
-| Angkat tangan, layar menyala | `9` (+ `58`) | `[aktif, mulaiHi, mulaiLo, akhirHi, akhirLo]` lalu `key 58 = [sepanjang hari]`. **Tidak dijawab S11** (tidak ada di menu HryFine untuk S11); ditahan di menu eksperimen |
+| Angkat tangan, layar menyala | `9` (+ `58`) | `[aktif, mulaiHi, mulaiLo, akhirHi, akhirLo]` lalu `key 58 = [sepanjang hari]`. Jam meng-ACK (status 1) tetapi layar belum terlihat menyala; ditahan di menu eksperimen |
 | Pemantauan tidur | `15` | sama dengan angkat tangan |
 | Jangan ganggu | `20` | sama dengan angkat tangan |
 | HR otomatis | `22` | `[aktif, 0, selangHi, selangLo, mulaiHi, mulaiLo, akhirHi, akhirLo]` |
@@ -195,8 +195,10 @@ menampilkan apa pun di jam.
 `mask` hari = 7 bit, bit 0 = Senin ... bit 6 = Minggu; `127` = setiap hari, `31` = hari kerja,
 `0` = sekali (`ReportUtils.getReport`). Pengaturan yang belum pernah diubah pengguna tidak dikirim.
 
-Jam meng-ACK (`FD`, status `1`) setiap perintah yang didukungnya; perintah yang tidak didukung
-dibiarkan tanpa jawaban. Aplikasi menunggu ACK sebentar dan memberi tahu bila jam tidak menjawab.
+Jam meng-ACK (`FD`, status `1`) perintah yang diterimanya. Saat layar jam mati, ACK bisa datang
+lambat (pengingat menetap `key 5` dan jangan ganggu `key 20` pernah terlihat "tidak menjawab"
+padahal jam bekerja), jadi aplikasi menunggu 2,5 detik, mengirim ulang sekali, lalu menunggu 4 detik
+sebelum menyarankan menyalakan layar jam.
 Nama pengguna dikirim lewat `key = 36`: `[panjang, UTF-8]` (maks. 16 byte).
 
 **Pesan aplikasi diteruskan** memakai `messagePush` (`key = 18`): payload
